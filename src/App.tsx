@@ -325,14 +325,19 @@ export default function App() {
     setSelectedSlotId(slot.id);
   }
 
-  async function removeSlots(ids: Set<string>) {
-    if (!ids.size || !window.confirm(`${ids.size}개 슬롯을 삭제할까요? 업로드된 원격 이미지는 자동 삭제하지 않습니다.`)) return;
+  async function removeSlots(ids: Set<string>, confirmation?: string) {
+    if (!ids.size || !window.confirm(confirmation ?? `${ids.size}개 슬롯을 삭제할까요? 업로드된 원격 이미지는 자동 삭제하지 않습니다.`)) return;
     const targets = character.slots.filter((slot) => ids.has(slot.id));
     await Promise.all(targets.flatMap((slot) => [deleteBlob(slot.originalBlobId), deleteBlob(slot.convertedBlobId)]));
     updateCharacter((current) => ({ ...current, slots: current.slots.filter((slot) => !ids.has(slot.id)) }));
     setSelectedIds(new Set());
     if (ids.has(selectedSlotId)) setSelectedSlotId('');
     flash(`${ids.size}개 슬롯을 삭제했습니다.`);
+  }
+
+  async function removeAllCharacterSlots() {
+    const ids = new Set(character.slots.map((slot) => slot.id));
+    await removeSlots(ids, `“${character.name}” 캐릭터의 슬롯 ${ids.size}개를 모두 삭제할까요?\n\n로컬 이미지는 함께 삭제되며, GitHub에 업로드된 파일은 자동 삭제하지 않습니다.`);
   }
 
   async function reconvertSelected() {
@@ -831,7 +836,16 @@ export default function App() {
         <header className="workspace-header">
           <div>
             <div className="eyebrow">{project.name} <span>/</span> {character.code}</div>
-            <h1>{character.name}</h1>
+            <input
+              className="character-name-input"
+              value={character.name}
+              aria-label="캐릭터 이름"
+              title="캐릭터 이름 편집"
+              onChange={(event) => updateCharacter((current) => ({ ...current, name: event.target.value }))}
+              onBlur={(event) => {
+                if (!event.target.value.trim()) updateCharacter((current) => ({ ...current, name: '이름 없는 캐릭터' }));
+              }}
+            />
           </div>
           <div className="header-actions">
             <button className="button secondary" onClick={exportZip} disabled={processing}>↓ ZIP 내보내기</button>
@@ -860,6 +874,7 @@ export default function App() {
         <div className="content-summary">
           <label><input type="checkbox" checked={selectedIds.size > 0 && visibleSlots.every((slot) => selectedIds.has(slot.id))} onChange={(event) => setSelectedIds(event.target.checked ? new Set(visibleSlots.map((slot) => slot.id)) : new Set())} /> {visibleSlots.length}개 슬롯</label>
           <div className="legend"><span><i className="dot local" /> 미업로드</span><span><i className="dot synced" /> 완료</span><span><i className="dot modified" /> 수정됨</span></div>
+          {character.slots.length > 0 && <button className="summary-delete" onClick={() => void removeAllCharacterSlots()}>캐릭터 슬롯 전체 삭제</button>}
           {view === 'grid' && <label className="size-control">작게 <input type="range" min="140" max="260" value={thumbnailSize} onChange={(event) => setThumbnailSize(Number(event.target.value))} /> 크게</label>}
         </div>
 
@@ -883,6 +898,7 @@ export default function App() {
                   {preview ? <img src={preview} alt={situation || `슬롯 ${slot.number}`} /> : <button className="empty-media" onClick={(event) => { event.stopPropagation(); setSelectedSlotId(slot.id); replaceInputRef.current?.click(); }}><span>＋</span><small>이미지 놓기</small></button>}
                   <label className="select-box" onClick={(event) => event.stopPropagation()}><input type="checkbox" checked={selectedIds.has(slot.id)} onChange={(event) => setSelectedIds((current) => { const next = new Set(current); event.target.checked ? next.add(slot.id) : next.delete(slot.id); return next; })} /></label>
                   <span className={`status-badge ${status.tone}`}><i />{status.label}</span>
+                  <button className="slot-delete" title={`${situation || `슬롯 ${slot.number}`} 삭제`} aria-label={`${situation || `슬롯 ${slot.number}`} 삭제`} onClick={(event) => { event.stopPropagation(); void removeSlots(new Set([slot.id])); }}>×</button>
                   <span className="drag-handle">⠿</span>
                 </div>
                 <div className="slot-info">

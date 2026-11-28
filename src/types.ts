@@ -75,7 +75,39 @@ export interface AppData {
   activeProjectId: string;
   activeCharacterId: string;
   presets: Array<{ id: string; name: string; situations: Record<number, string> }>;
+  keywordLibrary: KeywordLibrary;
   theme: 'light' | 'dark' | 'system';
+}
+
+export interface KeywordCategory {
+  id: string;
+  name: string;
+  order: number;
+}
+
+export interface KeywordItem {
+  id: string;
+  categoryId: string;
+  label: string;
+  aliases: string[];
+  favorite: boolean;
+  useCount: number;
+  lastUsedAt?: string;
+  isDefault: boolean;
+}
+
+export interface KeywordPreset {
+  id: string;
+  name: string;
+  keywordIds: string[];
+}
+
+export interface KeywordLibrary {
+  version: 1;
+  initialized: true;
+  categories: KeywordCategory[];
+  keywords: KeywordItem[];
+  presets: KeywordPreset[];
 }
 
 export interface GitHubUser {

@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
-import type { AppData, Character, GitHubRepository, GitHubUser, ImageSlot, Project, SyncStatus } from './types';
+import type { AppData, Character, GitHubRepository, GitHubUser, ImageSlot, KeywordLibrary, KeywordPreset, Project, SyncStatus } from './types';
 import { DEFAULT_PROMPT_TEMPLATE, DEFAULT_SITUATIONS } from './types';
+import defaultKeywordData from './data/default-keyword-library.json';
 import { deleteBlob, getBlob, loadAppData, putBlob, saveAppData } from './lib/storage';
 import { convertImage, isSupportedImage } from './lib/images';
 import { GitHubClient } from './lib/github';
@@ -62,6 +63,26 @@ function createProject(name = '첫 프로젝트'): Project {
   };
 }
 
+function createDefaultKeywordLibrary(): KeywordLibrary {
+  return {
+    version: 1,
+    initialized: true,
+    categories: defaultKeywordData.categories.map((category, order) => ({ id: category.id, name: category.name, order })),
+    keywords: defaultKeywordData.categories.flatMap((category) =>
+      category.keywords.map((label, index) => ({
+        id: `default-${category.id}-${index + 1}`,
+        categoryId: category.id,
+        label,
+        aliases: [],
+        favorite: false,
+        useCount: 0,
+        isDefault: true,
+      })),
+    ),
+    presets: [],
+  };
+}
+
 function initialData(): AppData {
   const stored = loadAppData();
   if (stored?.projects.length) {
@@ -70,6 +91,7 @@ function initialData(): AppData {
       presets: stored.presets.map((preset) =>
         preset.name === '기본 감정 세트' ? { ...preset, situations: { ...DEFAULT_SITUATIONS } } : preset,
       ),
+      keywordLibrary: stored.keywordLibrary ?? createDefaultKeywordLibrary(),
     };
   }
   const project = createProject();
@@ -79,6 +101,7 @@ function initialData(): AppData {
     activeProjectId: project.id,
     activeCharacterId: project.characters[0].id,
     presets: [{ id: uid(), name: '기본 감정 세트', situations: { ...DEFAULT_SITUATIONS } }],
+    keywordLibrary: createDefaultKeywordLibrary(),
     theme: 'system',
   };
 }
@@ -104,6 +127,7 @@ export default function App() {
   const [repositories, setRepositories] = useState<GitHubRepository[]>([]);
   const [githubBusy, setGithubBusy] = useState(false);
   const [promptImportText, setPromptImportText] = useState('');
+  const [libraryOpen, setLibraryOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const replaceInputRef = useRef<HTMLInputElement>(null);
   const backupInputRef = useRef<HTMLInputElement>(null);
@@ -176,6 +200,53 @@ export default function App() {
       ...current,
       characters: current.characters.map((item) => (item.id === data.activeCharacterId ? updater(item) : item)),
     }));
+  }
+
+  function updateKeywordLibrary(updater: (current: KeywordLibrary) => KeywordLibrary) {
+    setData((current) => ({ ...current, keywordLibrary: updater(current.keywordLibrary) }));
+  }
+
+  function addKeywordSlots(keywordIds: string[], targetCharacterIds: string[]) {
+    const keywords = keywordIds
+      .map((id) => data.keywordLibrary.keywords.find((keyword) => keyword.id === id))
+      .filter((keyword): keyword is NonNullable<typeof keyword> => Boolean(keyword));
+    if (!keywords.length || !targetCharacterIds.length) return;
+    const now = new Date().toISOString();
+    updateProject((current) => {
+      let sharedSituations = { ...current.sharedSituations };
+      const characters = current.characters.map((entry) => ({ ...entry, slots: [...entry.slots] }));
+      if (current.codeMode === 'shared') {
+        const used = new Set(current.characters.flatMap((entry) => entry.slots.map((slot) => slot.number)));
+        for (const keyword of keywords) {
+          let number = 1;
+          while (used.has(number)) number += 1;
+          used.add(number);
+          sharedSituations[number] = keyword.label;
+          for (const entry of characters.filter((item) => targetCharacterIds.includes(item.id))) {
+            entry.slots.push({ id: uid(), number, situation: keyword.label, status: 'local' });
+          }
+        }
+      } else {
+        for (const entry of characters.filter((item) => targetCharacterIds.includes(item.id))) {
+          const used = new Set(entry.slots.map((slot) => slot.number));
+          for (const keyword of keywords) {
+            let number = 1;
+            while (used.has(number)) number += 1;
+            used.add(number);
+            entry.slots.push({ id: uid(), number, situation: keyword.label, status: 'local' });
+          }
+        }
+      }
+      return { ...current, sharedSituations, characters };
+    });
+    const usedIds = new Set(keywordIds);
+    updateKeywordLibrary((current) => ({
+      ...current,
+      keywords: current.keywords.map((keyword) => usedIds.has(keyword.id)
+        ? { ...keyword, useCount: keyword.useCount + 1, lastUsedAt: now }
+        : keyword),
+    }));
+    flash(`${keywords.length}개 키워드를 ${targetCharacterIds.length}명 캐릭터의 빈 이미지 슬롯으로 추가했습니다.`);
   }
 
   function updateSlot(id: string, patch: Partial<ImageSlot>) {
@@ -686,6 +757,7 @@ export default function App() {
     const next = data.projects.find((item) => item.id === id)!;
     setData((current) => ({ ...current, activeProjectId: id, activeCharacterId: next.characters[0]?.id ?? '' }));
     setSelectedSlotId('');
+    setLibraryOpen(false);
   }
 
   if (!project || !character) return <div className="empty-app">프로젝트 또는 캐릭터를 생성해 주세요.</div>;
@@ -698,12 +770,13 @@ export default function App() {
   const uploadCount = project.characters.reduce((sum, item) => sum + item.slots.filter((slot) => ['local', 'modified', 'failed'].includes(slot.status) && slot.convertedBlobId).length, 0);
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${libraryOpen ? 'library-open' : ''}`}>
       <aside className="sidebar">
         <div className="brand">
           <span className="brand-mark">C</span>
           <div><strong>Crack</strong><span>Image Manager</span></div>
         </div>
+        <button className={`library-nav ${libraryOpen ? 'active' : ''}`} onClick={() => setLibraryOpen(true)}><span>⌗</span><strong>키워드 라이브러리</strong><small>{data.keywordLibrary.keywords.length}</small></button>
         <div className="side-section">
           <div className="side-heading"><span>프로젝트</span><button className="icon-button" onClick={addProject} title="프로젝트 추가">＋</button></div>
           <div className="side-list">
@@ -720,7 +793,7 @@ export default function App() {
           <div className="side-heading"><span>캐릭터</span><button className="icon-button" onClick={addCharacter} title="캐릭터 추가">＋</button></div>
           <div className="side-list">
             {project.characters.map((item) => (
-              <button key={item.id} className={`side-item character-item ${item.id === character.id ? 'active' : ''}`} onClick={() => setData((current) => ({ ...current, activeCharacterId: item.id }))}>
+              <button key={item.id} className={`side-item character-item ${!libraryOpen && item.id === character.id ? 'active' : ''}`} onClick={() => { setLibraryOpen(false); setData((current) => ({ ...current, activeCharacterId: item.id })); }}>
                 <span className="code-avatar">{item.code}</span>
                 <span className="side-label">{item.name}</span>
                 <span className="side-count">{item.slots.length}</span>
@@ -738,6 +811,16 @@ export default function App() {
           <button className="footer-link" onClick={() => setDialog('settings')}>⚙ 프로젝트 설정</button>
         </div>
       </aside>
+
+      {libraryOpen && <KeywordLibraryView
+        library={data.keywordLibrary}
+        project={project}
+        activeCharacterId={character.id}
+        onUpdate={updateKeywordLibrary}
+        onAddSlots={addKeywordSlots}
+        onClose={() => setLibraryOpen(false)}
+        onFlash={flash}
+      />}
 
       <main className="workspace" onDragOver={(event) => event.preventDefault()} onDrop={(event) => {
         if (draggedSlotId) return;
@@ -1039,5 +1122,249 @@ function SettingsModal({ project, character, repositories, data, onUpdate, onUpd
     </div>
     <div className="modal-actions split"><div><button className="button ghost" onClick={onDuplicateProject}>프로젝트 복제</button><button className="button danger-ghost" onClick={onDeleteProject}>프로젝트 삭제</button><button className="button ghost" onClick={onImportRemote}>원격 이미지 불러오기</button></div><button className="button primary" onClick={onClose}>설정 저장</button></div>
   </Modal>;
+}
+
+function KeywordLibraryView({ library, project, activeCharacterId, onUpdate, onAddSlots, onClose, onFlash }: {
+  library: KeywordLibrary;
+  project: Project;
+  activeCharacterId: string;
+  onUpdate: (updater: (library: KeywordLibrary) => KeywordLibrary) => void;
+  onAddSlots: (keywordIds: string[], characterIds: string[]) => void;
+  onClose: () => void;
+  onFlash: (message: string, tone?: 'ok' | 'error') => void;
+}) {
+  const [filter, setFilter] = useState('all');
+  const [search, setSearch] = useState('');
+  const [sort, setSort] = useState<'library' | 'frequency' | 'recent' | 'name'>('library');
+  const [selected, setSelected] = useState<string[]>([]);
+  const [targets, setTargets] = useState<string[]>([activeCharacterId]);
+  const importRef = useRef<HTMLInputElement>(null);
+  const categories = [...library.categories].sort((a, b) => a.order - b.order);
+  const categoryOrder = new Map(categories.map((category, index) => [category.id, index]));
+  const query = search.trim().toLocaleLowerCase('ko');
+  const registeredLabels = new Set(
+    project.characters
+      .filter((character) => targets.includes(character.id))
+      .flatMap((character) => character.slots.map((slot) => slot.situation)),
+  );
+  const visibleKeywords = library.keywords
+    .filter((keyword) => {
+      if (filter === 'favorites' && !keyword.favorite) return false;
+      if (filter === 'recent' && !keyword.lastUsedAt) return false;
+      if (!['all', 'favorites', 'recent'].includes(filter) && keyword.categoryId !== filter) return false;
+      return !query || keyword.label.toLocaleLowerCase('ko').includes(query) || keyword.aliases.some((alias) => alias.toLocaleLowerCase('ko').includes(query));
+    })
+    .sort((a, b) => {
+      if (sort === 'frequency') return b.useCount - a.useCount || a.label.localeCompare(b.label, 'ko');
+      if (sort === 'recent') return (b.lastUsedAt ?? '').localeCompare(a.lastUsedAt ?? '') || a.label.localeCompare(b.label, 'ko');
+      if (sort === 'name') return a.label.localeCompare(b.label, 'ko');
+      return (categoryOrder.get(a.categoryId) ?? 999) - (categoryOrder.get(b.categoryId) ?? 999) || a.label.localeCompare(b.label, 'ko');
+    });
+
+  const toggleKeyword = (id: string) => setSelected((current) => current.includes(id) ? current.filter((item) => item !== id) : [...current, id]);
+  const toggleFavorite = (id: string) => onUpdate((current) => ({
+    ...current,
+    keywords: current.keywords.map((keyword) => keyword.id === id ? { ...keyword, favorite: !keyword.favorite } : keyword),
+  }));
+
+  const addCategory = () => {
+    const name = window.prompt('새 카테고리 이름을 입력하세요.');
+    if (!name?.trim()) return;
+    if (library.categories.some((category) => category.name === name.trim())) return onFlash('같은 이름의 카테고리가 있습니다.', 'error');
+    const id = `category-${uid()}`;
+    onUpdate((current) => ({ ...current, categories: [...current.categories, { id, name: name.trim(), order: current.categories.length }] }));
+    setFilter(id);
+  };
+
+  const renameCategory = (id: string) => {
+    const category = library.categories.find((item) => item.id === id);
+    if (!category) return;
+    const name = window.prompt('카테고리 이름을 수정하세요.', category.name);
+    if (!name?.trim()) return;
+    onUpdate((current) => ({ ...current, categories: current.categories.map((item) => item.id === id ? { ...item, name: name.trim() } : item) }));
+  };
+
+  const deleteCategory = (id: string) => {
+    const category = library.categories.find((item) => item.id === id);
+    const count = library.keywords.filter((keyword) => keyword.categoryId === id).length;
+    if (!category || !window.confirm(`“${category.name}” 카테고리와 키워드 ${count}개를 삭제할까요? 기존 이미지 슬롯에는 영향을 주지 않습니다.`)) return;
+    onUpdate((current) => ({
+      ...current,
+      categories: current.categories.filter((item) => item.id !== id).map((item, order) => ({ ...item, order })),
+      keywords: current.keywords.filter((keyword) => keyword.categoryId !== id),
+      presets: current.presets.map((preset) => ({ ...preset, keywordIds: preset.keywordIds.filter((keywordId) => !current.keywords.some((keyword) => keyword.id === keywordId && keyword.categoryId === id)) })),
+    }));
+    setSelected((current) => current.filter((keywordId) => !library.keywords.some((keyword) => keyword.id === keywordId && keyword.categoryId === id)));
+    setFilter('all');
+  };
+
+  const moveCategory = (id: string, direction: -1 | 1) => {
+    const ordered = [...categories];
+    const index = ordered.findIndex((item) => item.id === id);
+    const target = index + direction;
+    if (index < 0 || target < 0 || target >= ordered.length) return;
+    [ordered[index], ordered[target]] = [ordered[target], ordered[index]];
+    onUpdate((current) => ({ ...current, categories: ordered.map((item, order) => ({ ...item, order })) }));
+  };
+
+  const addKeywords = () => {
+    const categoryId = !['all', 'favorites', 'recent'].includes(filter) ? filter : categories[0]?.id;
+    if (!categoryId) return onFlash('먼저 카테고리를 추가하세요.', 'error');
+    const raw = window.prompt('키워드를 쉼표 또는 줄바꿈으로 입력하세요.');
+    if (!raw?.trim()) return;
+    const labels = Array.from(new Set(raw.split(/[,\n]/).map((item) => item.trim()).filter(Boolean)));
+    const existing = new Set(library.keywords.map((keyword) => keyword.label.toLocaleLowerCase('ko')));
+    const added = labels.filter((label) => !existing.has(label.toLocaleLowerCase('ko')));
+    const duplicates = labels.length - added.length;
+    onUpdate((current) => ({
+      ...current,
+      keywords: [...current.keywords, ...added.map((label) => ({ id: `keyword-${uid()}`, categoryId, label, aliases: [], favorite: false, useCount: 0, isDefault: false }))],
+    }));
+    onFlash(`${added.length}개 키워드를 추가했습니다.${duplicates ? ` 중복 ${duplicates}개는 제외했습니다.` : ''}`);
+  };
+
+  const editKeyword = () => {
+    if (selected.length !== 1) return onFlash('편집할 키워드 하나만 선택하세요.', 'error');
+    const target = library.keywords.find((keyword) => keyword.id === selected[0]);
+    if (!target) return;
+    const label = window.prompt('키워드 이름을 수정하세요.', target.label);
+    if (!label?.trim()) return;
+    if (library.keywords.some((keyword) => keyword.id !== target.id && keyword.label.toLocaleLowerCase('ko') === label.trim().toLocaleLowerCase('ko'))) return onFlash('같은 키워드가 이미 있습니다.', 'error');
+    const aliasesRaw = window.prompt('검색용 유사어를 쉼표로 입력하세요. 유사어는 슬롯으로 생성되지 않습니다.', target.aliases.join(', '));
+    const aliases = Array.from(new Set((aliasesRaw ?? '').split(',').map((item) => item.trim()).filter(Boolean)));
+    onUpdate((current) => ({ ...current, keywords: current.keywords.map((keyword) => keyword.id === target.id ? { ...keyword, label: label.trim(), aliases } : keyword) }));
+  };
+
+  const deleteKeywords = () => {
+    if (!selected.length || !window.confirm(`선택한 키워드 ${selected.length}개를 삭제할까요? 기존 이미지 슬롯에는 영향을 주지 않습니다.`)) return;
+    const ids = new Set(selected);
+    onUpdate((current) => ({
+      ...current,
+      keywords: current.keywords.filter((keyword) => !ids.has(keyword.id)),
+      presets: current.presets.map((preset) => ({ ...preset, keywordIds: preset.keywordIds.filter((id) => !ids.has(id)) })),
+    }));
+    setSelected([]);
+  };
+
+  const savePreset = () => {
+    if (!selected.length) return onFlash('프리셋으로 저장할 키워드를 선택하세요.', 'error');
+    const name = window.prompt('키워드 조합 프리셋 이름을 입력하세요.');
+    if (!name?.trim()) return;
+    const preset: KeywordPreset = { id: `keyword-preset-${uid()}`, name: name.trim(), keywordIds: [...selected] };
+    onUpdate((current) => ({ ...current, presets: [...current.presets, preset] }));
+    onFlash('키워드 조합을 프리셋으로 저장했습니다.');
+  };
+
+  const exportLibrary = () => downloadBlob(
+    new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), library }, null, 2)], { type: 'application/json' }),
+    'crack-keyword-library.json',
+  );
+
+  const importLibrary = async (file?: File) => {
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text()) as unknown;
+      const candidate = (parsed && typeof parsed === 'object' && 'library' in parsed
+        ? (parsed as { library?: unknown }).library
+        : parsed) as Partial<KeywordLibrary> | undefined;
+      if (!candidate || candidate.version !== 1 || !Array.isArray(candidate.categories) || !Array.isArray(candidate.keywords)) throw new Error('올바른 키워드 라이브러리 JSON이 아닙니다.');
+      const ids = new Set<string>();
+      for (const keyword of candidate.keywords) {
+        if (!keyword.id || !keyword.label || ids.has(keyword.id)) throw new Error('중복되거나 잘못된 키워드 ID가 있습니다.');
+        ids.add(keyword.id);
+      }
+      const normalized: KeywordLibrary = { ...(candidate as KeywordLibrary), initialized: true, presets: candidate.presets ?? [] };
+      onUpdate(() => normalized);
+      setSelected([]);
+      setFilter('all');
+      onFlash(`${candidate.keywords.length}개 키워드 라이브러리를 가져왔습니다.`);
+    } catch (error) {
+      onFlash(error instanceof Error ? error.message : 'JSON 가져오기에 실패했습니다.', 'error');
+    }
+  };
+
+  const restoreDefaults = () => {
+    if (!window.confirm('사용자 수정 내용을 지우고 기본 키워드 라이브러리로 복원할까요? 기존 이미지 슬롯은 변경되지 않습니다.')) return;
+    onUpdate(() => createDefaultKeywordLibrary());
+    setSelected([]);
+    setFilter('all');
+    onFlash('기본 키워드 라이브러리를 복원했습니다.');
+  };
+
+  const addSelectedSlots = () => {
+    if (!selected.length || !targets.length) return onFlash('키워드와 대상 캐릭터를 선택하세요.', 'error');
+    const labels = selected.map((id) => library.keywords.find((keyword) => keyword.id === id)?.label).filter(Boolean) as string[];
+    const duplicateCount = project.characters
+      .filter((character) => targets.includes(character.id))
+      .reduce((sum, character) => sum + labels.filter((label) => character.slots.some((slot) => slot.situation === label)).length, 0);
+    if (duplicateCount && !window.confirm(`이미 등록된 키워드 슬롯이 ${duplicateCount}개 있습니다. 중복 슬롯도 추가할까요?`)) return;
+    onAddSlots(selected, targets);
+    setSelected([]);
+  };
+
+  const moveSelection = (index: number, direction: -1 | 1) => {
+    const target = index + direction;
+    if (target < 0 || target >= selected.length) return;
+    setSelected((current) => {
+      const next = [...current];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    });
+  };
+
+  return <section className="library-workspace">
+    <header className="library-header">
+      <div><div className="eyebrow">전역 도구</div><h1>이미지 키워드 라이브러리</h1></div>
+      <div className="header-actions"><button className="button ghost" onClick={restoreDefaults}>기본 복원</button><button className="button secondary" onClick={exportLibrary}>JSON 내보내기</button><button className="button secondary" onClick={() => importRef.current?.click()}>JSON 가져오기</button><button className="button primary" onClick={onClose}>프로젝트로 돌아가기</button></div>
+      <input ref={importRef} hidden type="file" accept="application/json" onChange={(event) => void importLibrary(event.target.files?.[0])} />
+    </header>
+    <div className="library-layout">
+      <aside className="library-filters">
+        <button className={filter === 'all' ? 'active' : ''} onClick={() => setFilter('all')}><span>⌗</span>전체 키워드<small>{library.keywords.length}</small></button>
+        <button className={filter === 'favorites' ? 'active' : ''} onClick={() => setFilter('favorites')}><span>★</span>즐겨찾기<small>{library.keywords.filter((item) => item.favorite).length}</small></button>
+        <button className={filter === 'recent' ? 'active' : ''} onClick={() => setFilter('recent')}><span>◷</span>최근 사용<small>{library.keywords.filter((item) => item.lastUsedAt).length}</small></button>
+        <div className="library-filter-heading"><span>카테고리</span><button onClick={addCategory}>＋</button></div>
+        <div className="category-list">{categories.map((category, index) => <div className={`category-row ${filter === category.id ? 'active' : ''}`} key={category.id}>
+          <button className="category-main" onClick={() => setFilter(category.id)}><span>{category.name}</span><small>{library.keywords.filter((keyword) => keyword.categoryId === category.id).length}</small></button>
+          <div className="category-actions"><button disabled={index === 0} onClick={() => moveCategory(category.id, -1)}>↑</button><button disabled={index === categories.length - 1} onClick={() => moveCategory(category.id, 1)}>↓</button><button onClick={() => renameCategory(category.id)}>✎</button><button onClick={() => deleteCategory(category.id)}>×</button></div>
+        </div>)}</div>
+        {library.presets.length > 0 && <><div className="library-filter-heading"><span>선택 프리셋</span></div><div className="keyword-presets">{library.presets.map((preset) => <div key={preset.id}><button onClick={() => setSelected(preset.keywordIds.filter((id) => library.keywords.some((keyword) => keyword.id === id)))}>{preset.name}<small>{preset.keywordIds.length}</small></button><button onClick={() => onUpdate((current) => ({ ...current, presets: current.presets.filter((item) => item.id !== preset.id) }))}>×</button></div>)}</div></>}
+      </aside>
+
+      <main className="keyword-browser">
+        <div className="keyword-toolbar">
+          <label className="library-search"><span>⌕</span><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="키워드 또는 유사어 검색" /></label>
+          <select value={sort} onChange={(event) => setSort(event.target.value as typeof sort)}><option value="library">라이브러리 순서</option><option value="frequency">사용 빈도순</option><option value="recent">최근 사용순</option><option value="name">가나다순</option></select>
+          <button className="button secondary" onClick={addKeywords}>＋ 키워드 추가</button>
+          <button className="button ghost" onClick={editKeyword}>편집·유사어</button>
+          <button className="button danger-ghost" onClick={deleteKeywords}>삭제</button>
+        </div>
+        <div className="keyword-summary"><strong>{visibleKeywords.length.toLocaleString()}개</strong><span>선택 {selected.length}개</span><span>등록됨 표시는 선택한 대상 캐릭터 기준입니다.</span></div>
+        <div className="keyword-groups">
+          {categories.filter((category) => ['all', 'favorites', 'recent'].includes(filter) || category.id === filter).map((category) => {
+            const items = visibleKeywords.filter((keyword) => keyword.categoryId === category.id);
+            if (!items.length) return null;
+            return <section key={category.id}><h2>{category.name}<small>{items.length}</small></h2><div className="keyword-chips">{items.map((keyword) => <div className={`keyword-chip ${selected.includes(keyword.id) ? 'selected' : ''} ${registeredLabels.has(keyword.label) ? 'registered' : ''}`} key={keyword.id}>
+              <button className="favorite-toggle" title="즐겨찾기" onClick={() => toggleFavorite(keyword.id)}>{keyword.favorite ? '★' : '☆'}</button>
+              <button className="keyword-label" onClick={() => toggleKeyword(keyword.id)}>{keyword.label}{registeredLabels.has(keyword.label) && <i>✓</i>}</button>
+              {keyword.useCount > 0 && <small>{keyword.useCount}</small>}
+            </div>)}</div></section>;
+          })}
+          {!visibleKeywords.length && <div className="keyword-empty">조건에 맞는 키워드가 없습니다.</div>}
+        </div>
+      </main>
+
+      <aside className="keyword-selection">
+        <div className="selection-heading"><div><strong>선택한 키워드</strong><span>{selected.length}개</span></div>{selected.length > 0 && <button onClick={() => setSelected([])}>전체 해제</button>}</div>
+        <div className="selected-keywords">{selected.map((id, index) => {
+          const keyword = library.keywords.find((item) => item.id === id);
+          if (!keyword) return null;
+          return <div key={id}><span>{index + 1}</span><strong>{keyword.label}</strong><button disabled={index === 0} onClick={() => moveSelection(index, -1)}>↑</button><button disabled={index === selected.length - 1} onClick={() => moveSelection(index, 1)}>↓</button><button onClick={() => toggleKeyword(id)}>×</button></div>;
+        })}{!selected.length && <p>중앙에서 키워드를 선택하면 순서대로 표시됩니다.</p>}</div>
+        <div className="target-characters"><strong>대상 캐릭터</strong>{project.characters.map((character) => <label key={character.id}><input type="checkbox" checked={targets.includes(character.id)} onChange={(event) => setTargets((current) => event.target.checked ? [...current, character.id] : current.filter((id) => id !== character.id))} /><span className="code-avatar">{character.code}</span><span>{character.name}</span><small>{character.slots.length}개</small></label>)}</div>
+        <div className="selection-actions"><button className="button secondary" onClick={savePreset}>선택 조합 프리셋 저장</button><button className="button primary" disabled={!selected.length || !targets.length} onClick={addSelectedSlots}>이미지 슬롯 일괄 추가</button></div>
+      </aside>
+    </div>
+  </section>;
 }
 

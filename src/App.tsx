@@ -64,7 +64,14 @@ function createProject(name = '첫 프로젝트'): Project {
 
 function initialData(): AppData {
   const stored = loadAppData();
-  if (stored?.projects.length) return stored;
+  if (stored?.projects.length) {
+    return {
+      ...stored,
+      presets: stored.presets.map((preset) =>
+        preset.name === '기본 감정 세트' ? { ...preset, situations: { ...DEFAULT_SITUATIONS } } : preset,
+      ),
+    };
+  }
   const project = createProject();
   return {
     version: 1,
@@ -647,6 +654,21 @@ export default function App() {
     flash('프롬프트의 캐릭터, 코드, 상황, 경로를 분석해 적용했습니다.');
   }
 
+  function validatePromptCompletion() {
+    const errors = validateProject(project);
+    if (errors.length) {
+      flash(errors[0], 'error');
+      return false;
+    }
+    const emptyCount = project.characters.reduce(
+      (sum, item) => sum + item.slots.filter((slot) => !slot.convertedBlobId && slot.status !== 'synced').length,
+      0,
+    );
+    if (emptyCount && !window.confirm(`이미지가 없는 슬롯이 ${emptyCount}개 있습니다. 해당 코드를 포함해 프롬프트를 완성할까요?`)) return false;
+    flash('코드와 파일명 규칙을 검증해 최종 프롬프트를 생성했습니다.');
+    return true;
+  }
+
   function onDropSlot(targetId: string) {
     if (!draggedSlotId || draggedSlotId === targetId) return;
     updateCharacter((current) => {
@@ -822,7 +844,7 @@ export default function App() {
               onRemove={() => void removeSlots(new Set([selectedSlot.id]))}
               onCopy={(text) => void navigator.clipboard.writeText(text).then(() => flash('클립보드에 복사했습니다.'))}
             /> : <div className="panel-empty"><span>◇</span><strong>이미지 슬롯을 선택하세요</strong><p>미리보기와 코드, URL, 변환 정보를 확인할 수 있습니다.</p></div>
-          ) : <PromptPanel project={project} prompt={prompt} onUpdate={updateProject} onCopy={(text) => void navigator.clipboard.writeText(text).then(() => flash('프롬프트를 복사했습니다.'))} />}
+          ) : <PromptPanel project={project} prompt={prompt} onUpdate={updateProject} onValidate={validatePromptCompletion} onCopy={(text) => void navigator.clipboard.writeText(text).then(() => flash('프롬프트를 복사했습니다.'))} />}
           <input ref={replaceInputRef} hidden type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => void replaceSelected(event.target.files?.[0])} />
         </>}
       </aside>
@@ -903,19 +925,31 @@ function Inspector({ project, character, slot, preview, onUpdate, onUpdateProjec
   </div>;
 }
 
-function PromptPanel({ project, prompt, onUpdate, onCopy }: { project: Project; prompt: string; onUpdate: (updater: (project: Project) => Project) => void; onCopy: (text: string) => void }) {
+function PromptPanel({ project, prompt, onUpdate, onValidate, onCopy }: { project: Project; prompt: string; onUpdate: (updater: (project: Project) => Project) => void; onValidate: () => boolean; onCopy: (text: string) => void }) {
   const [editing, setEditing] = useState(false);
+  const [completedPrompt, setCompletedPrompt] = useState('');
+  const dirty = Boolean(completedPrompt && completedPrompt !== prompt);
+  const outputPrompt = completedPrompt || prompt;
+  const completePrompt = () => {
+    if (!onValidate()) return;
+    setCompletedPrompt(prompt);
+    setEditing(false);
+  };
   return <div className="prompt-panel">
     <div className="prompt-options">
       <label><input type="checkbox" checked={project.onlyUploaded} onChange={(event) => onUpdate((current) => ({ ...current, onlyUploaded: event.target.checked }))} /> 업로드 완료 코드만</label>
       <label><input type="checkbox" checked={project.compactPrompt} onChange={(event) => onUpdate((current) => ({ ...current, compactPrompt: event.target.checked }))} /> 공백 최소화</label>
     </div>
-    <div className="prompt-stat"><span>실시간 미리보기</span><strong>{prompt.length.toLocaleString()}자</strong></div>
-    {editing ? <textarea className="template-editor" value={project.promptTemplate} onChange={(event) => onUpdate((current) => ({ ...current, promptTemplate: event.target.value }))} /> : <pre className="prompt-preview">{prompt}</pre>}
+    <button className="button primary prompt-complete" onClick={completePrompt}>✓ 프롬프트 생성 완료</button>
+    <div className={`completion-state ${dirty ? 'dirty' : completedPrompt ? 'done' : ''}`}>
+      {dirty ? '설정이 변경되었습니다. 완료 버튼을 다시 눌러 갱신하세요.' : completedPrompt ? '형식 검증 완료 · 복사 가능한 최종본' : '설정을 확인한 뒤 완료 버튼을 눌러 최종본을 만드세요.'}
+    </div>
+    <div className="prompt-stat"><span>{completedPrompt ? '최종 프롬프트' : '실시간 미리보기'}</span><strong>{outputPrompt.length.toLocaleString()}자</strong></div>
+    {editing ? <textarea className="template-editor" value={project.promptTemplate} onChange={(event) => onUpdate((current) => ({ ...current, promptTemplate: event.target.value }))} /> : <pre className="prompt-preview">{outputPrompt}</pre>}
     <div className="prompt-actions">
       <button className="button secondary" onClick={() => setEditing(!editing)}>{editing ? '미리보기' : '템플릿 편집'}</button>
-      <button className="button secondary" onClick={() => downloadBlob(new Blob([prompt], { type: 'text/plain;charset=utf-8' }), `${project.name}-prompt.txt`)}>TXT</button>
-      <button className="button primary grow" onClick={() => onCopy(prompt)}>전체 복사</button>
+      <button className="button secondary" onClick={() => downloadBlob(new Blob([outputPrompt], { type: 'text/plain;charset=utf-8' }), `${project.name}-prompt.txt`)}>TXT</button>
+      <button className="button primary grow" onClick={() => onCopy(outputPrompt)}>전체 복사</button>
     </div>
     <button className="text-button" onClick={() => onCopy(generateCodeRules(project))}>코드 치환 규칙만 복사</button>
   </div>;

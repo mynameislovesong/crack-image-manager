@@ -93,21 +93,10 @@ export interface GitHubRepository {
 }
 
 export const DEFAULT_SITUATIONS: Record<number, string> = {
-  1: '음료수 마심',
-  2: '졸림',
-  3: '기본',
-  4: '미소',
-  5: '화남',
-  6: '부끄러움',
-  7: '오열',
-  8: '비웃음',
-  9: '경멸',
-  10: '당황',
-  11: '붕괴 상태 약괴이화',
-  12: '파국 상태 괴이화 기본',
-  13: '파국 상태 괴이화 미소',
-  14: '파국 상태 괴이화 절망',
-  15: '섹스',
+  1: '기본',
+  2: '기쁨',
+  3: '슬픔',
+  4: '화남',
 };
 
 export const DEFAULT_PROMPT_TEMPLATE = `#이미지 출력

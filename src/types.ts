@@ -30,7 +30,9 @@ export interface ImageSlot {
   height?: number;
   originalSize?: number;
   convertedSize?: number;
+  convertedFormat?: OutputFormat;
   remoteSha?: string;
+  remotePath?: string;
   remoteUpdatedAt?: string;
   status: SyncStatus;
 }
@@ -65,6 +67,7 @@ export interface Project {
   characters: Character[];
   sharedSituations: Record<number, string>;
   promptTemplate: string;
+  promptFormat: 'url-template' | 'legacy';
   compactPrompt: boolean;
   onlyUploaded: boolean;
 }

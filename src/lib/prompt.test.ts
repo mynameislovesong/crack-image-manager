@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Project } from '../types';
 import { DEFAULT_PROMPT_TEMPLATE } from '../types';
-import { generatePrompt, parseExistingPrompt } from './prompt';
+import { fullImageUrlTemplate, generatePrompt, parseExistingPrompt, validatePromptAssets } from './prompt';
 import { filenameFor, projectBaseUrl, validateProject } from './utils';
 
 const project: Project = {
@@ -28,6 +28,7 @@ const project: Project = {
     },
   ],
   promptTemplate: DEFAULT_PROMPT_TEMPLATE,
+  promptFormat: 'url-template',
   compactPrompt: true,
   onlyUploaded: false,
 };
@@ -43,17 +44,55 @@ describe('파일명과 URL 생성', () => {
 });
 
 describe('프롬프트 생성과 파싱', () => {
-  it('캐릭터와 공통 상황 코드를 생성한다', () => {
+  it('전체 URL과 캐릭터·공통 상황 코드를 압축 형식으로 생성한다', () => {
     const result = generatePrompt(project);
-    expect(result).toContain('A= 하나');
-    expect(result).toContain('2= 미소');
-    expect(result).toContain('{캐릭터 코드}_{number}.{ext}');
+    expect(result).toContain('└https://raw.githubusercontent.com/creator/images/refs/heads/main/cast/{담당코드}_{표정/상황번호}.webp');
+    expect(result).toContain('└A=하나');
+    expect(result).toContain('└1=기본/2=미소');
+    expect(result).not.toMatch(/\{(?:char|number|ext)\}/);
   });
 
   it('업로드 완료 코드만 필터링한다', () => {
     const result = generatePrompt({ ...project, onlyUploaded: true });
-    expect(result).toContain('1= 기본');
-    expect(result).not.toContain('2= 미소');
+    expect(result).toContain('1=기본');
+    expect(result).not.toContain('2=미소');
+  });
+
+  it('JPEG·PNG 확장자와 파일명·폴더 구분자를 동적으로 반영한다', () => {
+    expect(fullImageUrlTemplate({ ...project, conversion: { ...project.conversion, format: 'jpeg' } })).toContain('{담당코드}_{표정/상황번호}.jpeg');
+    expect(fullImageUrlTemplate({ ...project, filenameRule: '{char}/{number}.{ext}', conversion: { ...project.conversion, format: 'png' } })).toContain('/{담당코드}/{표정/상황번호}.png');
+  });
+
+  it('캐릭터별 개별 코드 모드를 한 캐릭터당 한 줄로 출력한다', () => {
+    const individual: Project = {
+      ...project,
+      codeMode: 'individual',
+      characters: [
+        project.characters[0],
+        { id: 'c2', name: '둘', code: 'B', slots: [{ id: 'b1', number: 3, situation: '전투', status: 'local' }] },
+      ],
+    };
+    const result = generatePrompt(individual);
+    expect(result).toContain('└A=하나/B=둘');
+    expect(result).toContain('└A:1=기본/2=미소');
+    expect(result).toContain('└B:3=전투');
+  });
+
+  it('기존 경로·파일명 형식을 선택할 수 있다', () => {
+    const result = generatePrompt({ ...project, promptFormat: 'legacy' });
+    expect(result).toContain('이미지 기본 경로:');
+    expect(result).toContain('이미지 파일명 규칙:');
+  });
+
+  it('변환 형식과 업로드 경로가 현재 설정과 다른 경우 감지한다', () => {
+    const mismatched: Project = {
+      ...project,
+      characters: [{
+        ...project.characters[0],
+        slots: [{ ...project.characters[0].slots[0], convertedBlobId: 'blob', convertedFormat: 'jpeg', remotePath: 'old/A_1.jpeg', status: 'synced' }],
+      }],
+    };
+    expect(validatePromptAssets(mismatched).join('\n')).toMatch(/다시 변환|업로드 경로/);
   });
 
   it('기존 개별 코드 프롬프트를 구조화한다', () => {
@@ -62,6 +101,14 @@ describe('프롬프트 생성과 파싱', () => {
     expect(parsed.filenameRule).toBe('{char}{number}.jpeg');
     expect(parsed.characters).toEqual([{ code: 'A', name: '하나' }, { code: 'B', name: '둘' }]);
     expect(parsed.individualSituations.A[2]).toBe('미소');
+  });
+
+  it('신규 전체 URL 압축형 프롬프트를 다시 구조화한다', () => {
+    const parsed = parseExistingPrompt(generatePrompt(project));
+    expect(parsed.baseUrl).toBe('https://raw.githubusercontent.com/creator/images/refs/heads/main/cast');
+    expect(parsed.filenameRule).toBe('{char}_{number}.{ext}');
+    expect(parsed.characters).toEqual([{ code: 'A', name: '하나' }]);
+    expect(parsed.sharedSituations[2]).toBe('미소');
   });
 });
 

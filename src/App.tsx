@@ -537,6 +537,31 @@ export default function App() {
     flash('GitHub 연결을 해제했습니다. 프로젝트 설정은 유지됩니다.');
   }
 
+  async function createGithubRepository(name: string, isPrivate: boolean) {
+    if (!client || !name.trim()) return;
+    setGithubBusy(true);
+    try {
+      const repository = await client.createRepository(name.trim(), isPrivate);
+      setRepositories((current) => [repository, ...current.filter((item) => item.fullName !== repository.fullName)]);
+      updateProject((current) => ({
+        ...current,
+        repository: {
+          ...current.repository,
+          owner: repository.owner,
+          repo: repository.name,
+          branch: repository.defaultBranch,
+          private: repository.private,
+        },
+      }));
+      setDialog(null);
+      flash(`${repository.fullName} 레포지토리를 만들고 현재 프로젝트에 연결했습니다.`);
+    } catch (error) {
+      flash(error instanceof Error ? error.message : '레포지토리 생성에 실패했습니다.', 'error');
+    } finally {
+      setGithubBusy(false);
+    }
+  }
+
   async function uploadChanged() {
     if (!client) return setDialog('github');
     const errors = validateProject(project);
@@ -995,7 +1020,7 @@ export default function App() {
 
       {dialog === 'settings' && <SettingsModal project={project} character={character} repositories={repositories} data={data} onUpdate={updateProject} onUpdateCharacter={updateCharacter} onTheme={(theme) => setData((current) => ({ ...current, theme }))} onClose={() => setDialog(null)} onImportRemote={importRemoteImages} onDuplicateProject={duplicateProject} onDuplicateCharacter={duplicateCharacter} onDeleteProject={() => void deleteCurrentProject()} onDeleteCharacter={() => void deleteCurrentCharacter()} />}
 
-      {dialog === 'github' && <GitHubModal user={githubUser} repositories={repositories} currentToken={token} busy={githubBusy} onConnect={connectGithub} onDisconnect={disconnectGithub} onChoose={(repository) => updateProject((current) => ({ ...current, repository: { ...current.repository, owner: repository.owner, repo: repository.name, branch: repository.defaultBranch, private: repository.private } }))} onClose={() => setDialog(null)} />}
+      {dialog === 'github' && <GitHubModal user={githubUser} repositories={repositories} currentToken={token} busy={githubBusy} onConnect={connectGithub} onDisconnect={disconnectGithub} onCreate={createGithubRepository} onChoose={(repository) => updateProject((current) => ({ ...current, repository: { ...current.repository, owner: repository.owner, repo: repository.name, branch: repository.defaultBranch, private: repository.private } }))} onClose={() => setDialog(null)} />}
 
       {dialog === 'importPrompt' && <Modal title="기존 프롬프트 가져오기" onClose={() => setDialog(null)} wide>
         <p className="helper">기존 크랙 이미지 출력 프롬프트를 붙여넣으면 기본 경로, 파일명 규칙, 캐릭터와 상황 코드를 분석합니다.</p>
@@ -1096,23 +1121,33 @@ function Modal({ title, children, onClose, wide = false }: { title: string; chil
   </div>;
 }
 
-function GitHubModal({ user, repositories, currentToken, busy, onConnect, onDisconnect, onChoose, onClose }: {
+function GitHubModal({ user, repositories, currentToken, busy, onConnect, onDisconnect, onCreate, onChoose, onClose }: {
   user: GitHubUser | null;
   repositories: GitHubRepository[];
   currentToken: string;
   busy: boolean;
   onConnect: (token: string, remember: boolean) => void;
   onDisconnect: () => void;
+  onCreate: (name: string, isPrivate: boolean) => Promise<void>;
   onChoose: (repository: GitHubRepository) => void;
   onClose: () => void;
 }) {
   const [value, setValue] = useState(currentToken);
   const [remember, setRemember] = useState(Boolean(sessionStorage.getItem('crack-image-manager:github-token')));
+  const [repositoryName, setRepositoryName] = useState('');
+  const [privateRepository, setPrivateRepository] = useState(false);
   return <Modal title="GitHub 연결" onClose={onClose} wide>
     {user ? <>
       <div className="connected-user"><img src={user.avatarUrl} alt="" /><div><strong>{user.login}</strong><span>Fine-grained PAT 연결됨</span></div><button className="button danger-ghost" onClick={onDisconnect}>연결 해제</button></div>
       <h3 className="modal-subtitle">접근 가능한 레포지토리</h3>
+      {!repositories.length && <p className="helper">접근 가능한 레포지토리가 없습니다. 아래에서 새 레포지토리를 만들 수 있습니다.</p>}
       <div className="repo-list">{repositories.map((repository) => <button key={repository.fullName} onClick={() => { onChoose(repository); onClose(); }}><span>{repository.private ? '▣' : '□'}</span><strong>{repository.fullName}</strong><small>{repository.permissions?.push === false ? '읽기 전용' : repository.defaultBranch}</small></button>)}</div>
+      <h3 className="modal-subtitle repo-create-title">새 레포지토리 만들기</h3>
+      <div className="repo-create-row">
+        <label>이름<input value={repositoryName} onChange={(event) => setRepositoryName(event.target.value.replace(/\s+/g, '-'))} placeholder="character-images" /></label>
+        <label className="check-row"><input type="checkbox" checked={privateRepository} onChange={(event) => setPrivateRepository(event.target.checked)} /> 비공개</label>
+        <button className="button primary" disabled={busy || !repositoryName.trim()} onClick={() => void onCreate(repositoryName, privateRepository)}>{busy ? '생성 중…' : '생성 및 연결'}</button>
+      </div>
     </> : <>
       <p className="helper">Fine-grained PAT에는 업로드할 레포지토리의 Contents 읽기/쓰기 권한이 필요합니다. 토큰은 커밋이나 백업에 포함되지 않습니다.</p>
       <label className="token-field">Personal Access Token<input type="password" value={value} onChange={(event) => setValue(event.target.value)} placeholder="github_pat_…" autoComplete="off" /></label>

@@ -106,3 +106,44 @@ describe('GitHub 오류 구분과 기존 업로드 회귀', () => {
   });
 });
 
+describe('원격 이미지 변경', () => {
+  it('삭제 전에 최신 파일 SHA를 확인하고 null 트리 항목으로 커밋한다', async () => {
+    const responses = [
+      json({ object: { sha: 'head' } }),
+      json({ tree: { sha: 'tree' } }),
+      json({ sha: 'latest', path: 'cast/A1.webp' }),
+      json({ sha: 'next-tree' }, 201),
+      json({ sha: 'next-commit' }, 201),
+      new Response(null, { status: 204 }),
+    ];
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(responses.shift()!));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(new GitHubClient('token').deleteFilesAtomic(settings, [{ path: 'cast/A1.webp', sha: 'latest' }], 'Delete image')).resolves.toBe('next-commit');
+    expect(String(fetchMock.mock.calls[2][0])).toContain('/contents/cast/A1.webp');
+    const treeBody = JSON.parse(String(fetchMock.mock.calls[3][1]?.body));
+    expect(treeBody.tree).toEqual([{ path: 'cast/A1.webp', mode: '100644', type: 'blob', sha: null }]);
+  });
+
+  it('교환 시 두 경로의 최신 SHA를 확인한 뒤 blob SHA를 맞바꾼다', async () => {
+    const responses = [
+      json({ object: { sha: 'head' } }), json({ tree: { sha: 'tree' } }),
+      json({ sha: 'sha-a' }), json({ sha: 'sha-b' }),
+      json({ sha: 'next-tree' }, 201), json({ sha: 'next-commit' }, 201), new Response(null, { status: 204 }),
+    ];
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(responses.shift()!));
+    vi.stubGlobal('fetch', fetchMock);
+    await new GitHubClient('token').swapFiles(settings, { path: 'cast/A1.webp', sha: 'sha-a' }, { path: 'cast/A2.webp', sha: 'sha-b' }, 'Swap images');
+    const treeBody = JSON.parse(String(fetchMock.mock.calls[4][1]?.body));
+    expect(treeBody.tree).toEqual([
+      { path: 'cast/A1.webp', mode: '100644', type: 'blob', sha: 'sha-b' },
+      { path: 'cast/A2.webp', mode: '100644', type: 'blob', sha: 'sha-a' },
+    ]);
+  });
+
+  it('교체 대상 SHA가 달라지면 충돌로 중단한다', async () => {
+    const responses = [json({ object: { sha: 'head' } }), json({ tree: { sha: 'tree' } }), json({ sha: 'changed' })];
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(responses.shift()!)));
+    await expect(new GitHubClient('token').replaceFile(settings, { path: 'cast/A1.webp', sha: 'old', blob: imageBlob('new') }, 'Replace image')).rejects.toThrow('새로고침');
+  });
+});
+

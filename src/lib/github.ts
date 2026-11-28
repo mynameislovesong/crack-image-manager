@@ -7,6 +7,19 @@ interface UploadFile {
   expectedSha?: string;
 }
 
+export interface RemoteImageFile {
+  name: string;
+  path: string;
+  sha: string;
+  download_url: string | null;
+  type: string;
+  size?: number;
+}
+
+type RemoteChange =
+  | { kind: 'write'; path: string; blob?: Blob; sha?: string; expectedSha?: string; mustNotExist?: boolean }
+  | { kind: 'delete'; path: string; expectedSha?: string };
+
 const API = 'https://api.github.com';
 
 export type GitHubErrorKind = 'auth' | 'permission' | 'network' | 'branch' | 'empty' | 'conflict' | 'api';
@@ -119,14 +132,95 @@ export class GitHubClient {
     if (!head) return [];
     const path = normalizePath(settings.path);
     const encodedPath = path.split('/').map(encodeURIComponent).join('/');
-    let files: Array<{ name: string; path: string; sha: string; download_url: string | null; type: string }>;
+    let files: RemoteImageFile[];
     try {
-      files = await this.request<Array<{ name: string; path: string; sha: string; download_url: string | null; type: string }>>(`${repoPath}/contents/${encodedPath}?ref=${encodeURIComponent(settings.branch)}`);
+      files = await this.request<RemoteImageFile[]>(`${repoPath}/contents/${encodedPath}?ref=${encodeURIComponent(settings.branch)}`);
     } catch (error) {
       if (error instanceof GitHubApiError && error.status === 404) return [];
       throw error;
     }
     return files.filter((file) => file.type === 'file' && /\.(png|jpe?g|webp)$/i.test(file.name));
+  }
+
+  private async latestFile(repoPath: string, branch: string, path: string) {
+    return this.request<{ sha: string; path: string }>(`${repoPath}/contents/${normalizePath(path).split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(branch)}`);
+  }
+
+  private async applyChangesAtomic(settings: RepositorySettings, changes: RemoteChange[], message: string) {
+    if (!changes.length) throw new Error('적용할 원격 변경 사항이 없습니다.');
+    const repoPath = this.repositoryPath(settings);
+    const head = await this.getBranchHead(repoPath, settings.branch);
+    if (!head) throw new GitHubApiError('empty', '삭제하거나 교체할 원격 이미지가 없습니다.');
+    const baseCommit = await this.request<{ tree: { sha: string } }>(`${repoPath}/git/commits/${head}`);
+    const verified = new Map<string, string>();
+    for (const change of changes) {
+      if (change.kind === 'write' && change.mustNotExist) {
+        try {
+          await this.latestFile(repoPath, settings.branch, change.path);
+          throw new GitHubApiError('conflict', `${change.path} 파일이 이미 존재합니다. 목록을 새로고침하세요.`, 409);
+        } catch (error) {
+          if (!(error instanceof GitHubApiError) || error.status !== 404) throw error;
+        }
+      }
+      if (!change.expectedSha) continue;
+      const current = await this.latestFile(repoPath, settings.branch, change.path);
+      if (current.sha !== change.expectedSha) {
+        throw new GitHubApiError('conflict', `${change.path} 파일이 원격에서 변경되었습니다. 목록을 새로고침한 뒤 다시 시도하세요.`, 409);
+      }
+      verified.set(change.path, current.sha);
+    }
+    const treeItems = await Promise.all(changes.map(async (change) => {
+      const path = normalizePath(change.path);
+      if (change.kind === 'delete') return { path, mode: '100644', type: 'blob', sha: null };
+      let sha = change.sha;
+      if (change.blob) {
+        const bytes = new Uint8Array(await change.blob.arrayBuffer());
+        let binary = '';
+        for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+        sha = (await this.request<{ sha: string }>(`${repoPath}/git/blobs`, {
+          method: 'POST',
+          body: JSON.stringify({ content: btoa(binary), encoding: 'base64' }),
+        })).sha;
+      }
+      if (!sha) sha = verified.get(change.path);
+      if (!sha) throw new Error(`${path}에 기록할 이미지 데이터를 찾을 수 없습니다.`);
+      return { path, mode: '100644', type: 'blob', sha };
+    }));
+    const tree = await this.request<{ sha: string }>(`${repoPath}/git/trees`, {
+      method: 'POST',
+      body: JSON.stringify({ base_tree: baseCommit.tree.sha, tree: treeItems }),
+    });
+    const commit = await this.request<{ sha: string }>(`${repoPath}/git/commits`, {
+      method: 'POST',
+      body: JSON.stringify({ message, tree: tree.sha, parents: [head] }),
+    });
+    await this.request(`${repoPath}/git/refs/heads/${encodeURIComponent(settings.branch)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ sha: commit.sha, force: false }),
+    });
+    return commit.sha;
+  }
+
+  async deleteFilesAtomic(settings: RepositorySettings, files: Array<{ path: string; sha: string }>, message: string) {
+    return this.applyChangesAtomic(settings, files.map((file) => ({ kind: 'delete', path: file.path, expectedSha: file.sha })), message);
+  }
+
+  async replaceFile(settings: RepositorySettings, file: { path: string; sha: string; blob: Blob }, message: string) {
+    return this.applyChangesAtomic(settings, [{ kind: 'write', path: file.path, blob: file.blob, expectedSha: file.sha }], message);
+  }
+
+  async renameFile(settings: RepositorySettings, file: { path: string; sha: string; nextPath: string }, message: string) {
+    return this.applyChangesAtomic(settings, [
+      { kind: 'write', path: file.nextPath, sha: file.sha, mustNotExist: true },
+      { kind: 'delete', path: file.path, expectedSha: file.sha },
+    ], message);
+  }
+
+  async swapFiles(settings: RepositorySettings, first: { path: string; sha: string }, second: { path: string; sha: string }, message: string) {
+    return this.applyChangesAtomic(settings, [
+      { kind: 'write', path: first.path, sha: second.sha, expectedSha: first.sha },
+      { kind: 'write', path: second.path, sha: first.sha, expectedSha: second.sha },
+    ], message);
   }
 
   async uploadFilesAtomic(settings: RepositorySettings, files: UploadFile[], message: string): Promise<string> {

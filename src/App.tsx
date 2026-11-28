@@ -5,7 +5,7 @@ import { DEFAULT_SITUATIONS } from './types';
 import defaultKeywordData from './data/default-keyword-library.json';
 import { deleteBlob, getBlob, loadAppData, putBlob, saveAppData } from './lib/storage';
 import { convertImage, isSupportedImage } from './lib/images';
-import { GitHubClient } from './lib/github';
+import { GitHubClient, type RemoteImageFile } from './lib/github';
 import { generateCodeRules, generatePrompt, imageMarkdown, parseExistingPrompt, validatePromptAssets } from './lib/prompt';
 import {
   downloadBlob,
@@ -112,7 +112,7 @@ function initialData(): AppData {
   };
 }
 
-type DialogName = 'project' | 'settings' | 'github' | 'importPrompt' | 'backup' | 'preset' | null;
+type DialogName = 'project' | 'settings' | 'github' | 'remote' | 'importPrompt' | 'backup' | 'preset' | null;
 
 export default function App() {
   const [data, setData] = useState<AppData>(initialData);
@@ -133,6 +133,8 @@ export default function App() {
   const [githubUser, setGithubUser] = useState<GitHubUser | null>(null);
   const [repositories, setRepositories] = useState<GitHubRepository[]>([]);
   const [githubBusy, setGithubBusy] = useState(false);
+  const [remoteFiles, setRemoteFiles] = useState<RemoteImageFile[]>([]);
+  const [remoteSelected, setRemoteSelected] = useState<Set<string>>(new Set());
   const [promptImportText, setPromptImportText] = useState('');
   const [libraryOpen, setLibraryOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -192,6 +194,8 @@ export default function App() {
     setNotice({ message, tone });
     window.setTimeout(() => setNotice(null), 3600);
   }
+
+  const cacheBustedUrl = (url: string | null | undefined, sha?: string) => url ? `${url}${url.includes('?') ? '&' : '?'}v=${encodeURIComponent(sha ?? Date.now().toString())}` : undefined;
 
   function updateProject(updater: (current: Project) => Project) {
     setData((current) => ({
@@ -342,18 +346,37 @@ export default function App() {
   }
 
   async function removeSlots(ids: Set<string>, confirmation?: string) {
-    if (!ids.size || !window.confirm(confirmation ?? `${ids.size}개 슬롯을 삭제할까요? 업로드된 원격 이미지는 자동 삭제하지 않습니다.`)) return;
+    if (!ids.size || !window.confirm(confirmation ?? `${ids.size}개 로컬 슬롯을 삭제할까요?`)) return;
     const targets = character.slots.filter((slot) => ids.has(slot.id));
+    const remoteTargets = targets.filter((slot): slot is ImageSlot & { remotePath: string; remoteSha: string } => Boolean(slot.remotePath && slot.remoteSha));
+    if (remoteTargets.length && client) {
+      const deleteRemote = window.confirm(
+        `${remoteTargets.length}개 슬롯은 GitHub에도 업로드되어 있습니다.\n\n[확인] 로컬 슬롯과 GitHub 원격 파일 모두 삭제\n[취소] 로컬 슬롯만 삭제\n\n원격 삭제 대상:\n${remoteTargets.map((slot) => slot.remotePath).join('\n')}`,
+      );
+      if (deleteRemote) {
+        setProcessing(true);
+        try {
+          await client.deleteFilesAtomic(project.repository, remoteTargets.map((slot) => ({ path: slot.remotePath, sha: slot.remoteSha })), `Delete ${remoteTargets.length} ${project.name} images`);
+          await refreshRemoteImages();
+        } catch (error) {
+          setProcessing(false);
+          return flash(error instanceof Error ? error.message : '원격 이미지 삭제에 실패했습니다.', 'error');
+        }
+        setProcessing(false);
+      }
+    } else if (remoteTargets.length) {
+      flash('GitHub가 연결되지 않아 로컬 슬롯만 삭제합니다.', 'error');
+    }
     await Promise.all(targets.flatMap((slot) => [deleteBlob(slot.originalBlobId), deleteBlob(slot.convertedBlobId)]));
     updateCharacter((current) => ({ ...current, slots: current.slots.filter((slot) => !ids.has(slot.id)) }));
     setSelectedIds(new Set());
     if (ids.has(selectedSlotId)) setSelectedSlotId('');
-    flash(`${ids.size}개 슬롯을 삭제했습니다.`);
+    flash(`${ids.size}개 로컬 슬롯을 삭제했습니다.`);
   }
 
   async function removeAllCharacterSlots() {
     const ids = new Set(character.slots.map((slot) => slot.id));
-    await removeSlots(ids, `“${character.name}” 캐릭터의 슬롯 ${ids.size}개를 모두 삭제할까요?\n\n로컬 이미지는 함께 삭제되며, GitHub에 업로드된 파일은 자동 삭제하지 않습니다.`);
+    await removeSlots(ids, `“${character.name}” 캐릭터의 로컬 슬롯 ${ids.size}개를 모두 삭제할까요? 원격 파일 삭제 여부는 다음 단계에서 선택합니다.`);
   }
 
   async function reconvertSelected() {
@@ -581,8 +604,18 @@ export default function App() {
         .map((slot) => ({ character: item, slot })),
     );
     if (!targets.length) return flash('업로드할 변경 이미지가 없습니다.', 'error');
-    const summary = targets.slice(0, 8).map(({ character: item, slot }) => filenameFor(project, item, slot.number)).join('\n');
-    if (!window.confirm(`${targets.length}개 이미지를 하나의 커밋으로 업로드합니다.\n\n${summary}${targets.length > 8 ? '\n…' : ''}`)) return;
+    let latestFiles: RemoteImageFile[];
+    try {
+      latestFiles = await client.listImages(project.repository);
+    } catch (error) {
+      return flash(error instanceof Error ? error.message : '업로드 전 원격 파일 목록을 확인하지 못했습니다.', 'error');
+    }
+    const latestByName = new Map(latestFiles.map((file) => [file.name, file]));
+    const summary = targets.slice(0, 12).map(({ character: item, slot }) => {
+      const name = filenameFor(project, item, slot.number);
+      return `${latestByName.has(name) ? '덮어쓰기' : '신규 업로드'} · ${name}`;
+    }).join('\n');
+    if (!window.confirm(`다음 ${targets.length}개 변경을 하나의 커밋으로 적용할까요?\n\n${summary}${targets.length > 12 ? '\n…' : ''}\n\n덮어쓰기 파일은 기존 파일명과 URL을 유지합니다.`)) return;
     setProcessing(true);
     const ids = new Set(targets.map(({ slot }) => slot.id));
     updateProject((current) => ({
@@ -600,12 +633,13 @@ export default function App() {
         files.push({
           path: filenameFor(project, target.character, target.slot.number),
           blob,
-          expectedSha: target.slot.remoteSha,
+          expectedSha: latestByName.get(filenameFor(project, target.character, target.slot.number))?.sha,
         });
       }
       await client.uploadFilesAtomic(project.repository, files, `Update ${project.name} images`);
-      const remoteFiles = await client.listImages(project.repository).catch(() => []);
-      const remoteByName = new Map(remoteFiles.map((file) => [file.name, file]));
+      const latestRemoteFiles = await client.listImages(project.repository).catch(() => []);
+      setRemoteFiles(latestRemoteFiles);
+      const remoteByName = new Map(latestRemoteFiles.map((file) => [file.name, file]));
       updateProject((current) => ({
         ...current,
         lastSyncAt: new Date().toISOString(),
@@ -649,38 +683,139 @@ export default function App() {
     return new RegExp(`^${source}$`, 'i');
   }
 
+  function syncRemoteFiles(files: RemoteImageFile[]) {
+    updateProject((current) => {
+      const regex = filenameRegex(current);
+      const byName = new Map(files.map((file) => [file.name, file]));
+      const characters = current.characters.map((entry) => ({
+        ...entry,
+        slots: entry.slots.map((slot) => {
+          const file = byName.get(filenameFor(current, entry, slot.number));
+          if (file) return { ...slot, status: 'synced' as const, remoteSha: file.sha, remotePath: file.path, remoteUpdatedAt: new Date().toISOString() };
+          if (slot.remotePath) return { ...slot, status: 'local' as const, remoteSha: undefined, remotePath: undefined, remoteUpdatedAt: undefined };
+          return slot;
+        }),
+      }));
+      for (const file of files) {
+        const match = file.name.match(regex);
+        if (!match?.groups) continue;
+        const code = match.groups.char.toUpperCase();
+        const number = Number(match.groups.number);
+        let target = characters.find((entry) => entry.code.toUpperCase() === code);
+        if (!target) {
+          target = { id: uid(), name: `캐릭터 ${code}`, code, slots: [] };
+          characters.push(target);
+        }
+        const existing = target.slots.find((slot) => slot.number === number);
+        if (!existing) target.slots.push({ id: uid(), number, situation: current.sharedSituations[number] ?? '', status: 'synced', remoteSha: file.sha, remotePath: file.path, remoteUpdatedAt: new Date().toISOString() });
+      }
+      return { ...current, characters, lastSyncAt: new Date().toISOString() };
+    });
+  }
+
+  async function refreshRemoteImages() {
+    if (!client) return [];
+    const files = await client.listImages(project.repository);
+    setRemoteFiles(files);
+    syncRemoteFiles(files);
+    return files;
+  }
+
+  async function openRemoteManager() {
+    if (!client) return setDialog('github');
+    setDialog('remote');
+    setRemoteSelected(new Set());
+    setGithubBusy(true);
+    try {
+      await refreshRemoteImages();
+    } catch (error) {
+      flash(error instanceof Error ? error.message : '원격 이미지 목록을 불러오지 못했습니다.', 'error');
+    } finally {
+      setGithubBusy(false);
+    }
+  }
+
+  async function deleteRemoteSelection() {
+    if (!client) return;
+    const targets = remoteFiles.filter((file) => remoteSelected.has(file.path));
+    if (!targets.length || !window.confirm(`다음 ${targets.length}개 GitHub 원격 파일을 삭제할까요?\n\n${targets.map((file) => `삭제 · ${file.path}`).join('\n')}\n\n이 작업은 새 Git 커밋으로 기록됩니다.`)) return;
+    setGithubBusy(true);
+    try {
+      await client.deleteFilesAtomic(project.repository, targets.map((file) => ({ path: file.path, sha: file.sha })), `Delete ${targets.length} remote images`);
+      setRemoteSelected(new Set());
+      await refreshRemoteImages();
+      flash(`${targets.length}개 원격 이미지를 삭제했습니다.`);
+    } catch (error) {
+      flash(error instanceof Error ? error.message : '원격 이미지 삭제에 실패했습니다.', 'error');
+    } finally {
+      setGithubBusy(false);
+    }
+  }
+
+  async function replaceRemoteFile(target: RemoteImageFile, file?: File) {
+    if (!client || !file || !isSupportedImage(file)) return;
+    if (!window.confirm(`다음 원격 파일을 새 이미지로 덮어쓸까요?\n\n교체 · ${target.path}\n새 이미지 · ${file.name}\n\n기존 파일명과 URL은 유지됩니다.`)) return;
+    setGithubBusy(true);
+    try {
+      const extension = target.name.split('.').pop()?.toLowerCase();
+      const format = extension === 'png' || extension === 'webp' ? extension : 'jpeg';
+      const converted = await convertImage(file, { ...project.conversion, format });
+      await client.replaceFile(project.repository, { path: target.path, sha: target.sha, blob: converted.blob }, `Replace ${target.name}`);
+      await refreshRemoteImages();
+      flash(`${target.name} 이미지를 교체했습니다. 파일명과 URL은 유지됩니다.`);
+    } catch (error) {
+      flash(error instanceof Error ? error.message : '원격 이미지 교체에 실패했습니다.', 'error');
+    } finally {
+      setGithubBusy(false);
+    }
+  }
+
+  async function renameRemoteFile(target: RemoteImageFile) {
+    if (!client) return;
+    const nextName = window.prompt('새 파일명을 입력하세요. 숫자 코드를 바꾸려면 파일명의 숫자를 수정하세요.', target.name)?.trim();
+    if (!nextName || nextName === target.name) return;
+    if (!/^[^/\\]+\.(?:png|jpe?g|webp)$/i.test(nextName)) return flash('경로 문자를 제외한 이미지 파일명을 입력하세요.', 'error');
+    const nextPath = normalizePath([...target.path.split('/').slice(0, -1), nextName].join('/'));
+    if (remoteFiles.some((file) => file.path.toLowerCase() === nextPath.toLowerCase())) return flash('같은 이름의 원격 파일이 이미 있습니다.', 'error');
+    if (!window.confirm(`다음 원격 파일명과 코드를 변경할까요?\n\n이름 변경 · ${target.path}\n→ ${nextPath}`)) return;
+    setGithubBusy(true);
+    try {
+      await client.renameFile(project.repository, { path: target.path, sha: target.sha, nextPath }, `Rename ${target.name} to ${nextName}`);
+      await refreshRemoteImages();
+      flash(`${target.name}을 ${nextName}으로 변경했습니다.`);
+    } catch (error) {
+      flash(error instanceof Error ? error.message : '원격 파일명 변경에 실패했습니다.', 'error');
+    } finally {
+      setGithubBusy(false);
+    }
+  }
+
+  async function swapRemoteSelection() {
+    if (!client) return;
+    const targets = remoteFiles.filter((file) => remoteSelected.has(file.path));
+    if (targets.length !== 2) return flash('교환할 원격 이미지 2개를 선택하세요.', 'error');
+    if (!window.confirm(`두 슬롯의 원격 이미지를 교환할까요? 파일명과 URL은 유지됩니다.\n\n교환 · ${targets[0].path}\n↔ ${targets[1].path}`)) return;
+    setGithubBusy(true);
+    try {
+      await client.swapFiles(project.repository, targets[0], targets[1], 'Swap remote images');
+      setRemoteSelected(new Set());
+      await refreshRemoteImages();
+      flash('두 원격 이미지를 교환했습니다.');
+    } catch (error) {
+      flash(error instanceof Error ? error.message : '원격 이미지 교환에 실패했습니다.', 'error');
+    } finally {
+      setGithubBusy(false);
+    }
+  }
+
   async function importRemoteImages() {
     if (!client) return setDialog('github');
     setProcessing(true);
     try {
       const files = await client.listImages(project.repository);
-      const regex = filenameRegex(project);
-      const matches = files.map((file) => ({ file, match: file.name.match(regex) })).filter((item) => item.match?.groups);
-      updateProject((current) => {
-        const characters = [...current.characters];
-        for (const { file, match } of matches) {
-          const code = match!.groups!.char.toUpperCase();
-          const number = Number(match!.groups!.number);
-          let target = characters.find((item) => item.code.toUpperCase() === code);
-          if (!target) {
-            target = { id: uid(), name: `캐릭터 ${code}`, code, slots: [] };
-            characters.push(target);
-          }
-          const existing = target.slots.find((slot) => slot.number === number);
-          const imported: ImageSlot = {
-            ...(existing ?? { id: uid(), number, situation: current.sharedSituations[number] ?? '' }),
-            status: 'synced',
-            remoteSha: file.sha,
-            remotePath: file.path,
-            remoteUpdatedAt: new Date().toISOString(),
-          };
-          target.slots = existing
-            ? target.slots.map((slot) => (slot.id === existing.id ? imported : slot))
-            : [...target.slots, imported].sort((a, b) => a.number - b.number);
-        }
-        return { ...current, characters, lastSyncAt: new Date().toISOString() };
-      });
-      flash(`${matches.length}개 원격 이미지를 파일명 규칙으로 연결했습니다.`);
+      setRemoteFiles(files);
+      syncRemoteFiles(files);
+      flash(`${files.length}개 원격 이미지를 파일명 규칙으로 연결했습니다.`);
     } catch (error) {
       flash(error instanceof Error ? error.message : '원격 이미지 조회에 실패했습니다.', 'error');
     } finally {
@@ -901,6 +1036,7 @@ export default function App() {
               title={project.characters.length <= 1 ? '캐릭터를 하나 더 만든 뒤 삭제할 수 있습니다.' : `${character.name} 캐릭터 삭제`}
             >캐릭터 삭제</button>
             <button className="button secondary" onClick={exportZip} disabled={processing}>↓ ZIP 내보내기</button>
+            <button className="button secondary" onClick={() => void openRemoteManager()} disabled={processing}>☁ 원격 관리</button>
             <button className="button primary" onClick={uploadChanged} disabled={processing}>↥ {uploadCount ? `${uploadCount}개 ` : ''}업로드</button>
           </div>
         </header>
@@ -934,8 +1070,8 @@ export default function App() {
           {visibleSlots.map((slot) => {
             const situation = project.codeMode === 'shared' ? project.sharedSituations[slot.number] ?? slot.situation : slot.situation;
             const status = STATUS[slot.status];
-            const remotePreview = slot.status === 'synced' && projectBaseUrl(project) ? `${projectBaseUrl(project)}/${filenameFor(project, character, slot.number)}` : undefined;
-            const preview = previews[slot.id] ?? remotePreview;
+            const remotePreview = slot.status === 'synced' && projectBaseUrl(project) ? cacheBustedUrl(`${projectBaseUrl(project)}/${filenameFor(project, character, slot.number)}`, slot.remoteSha) : undefined;
+            const preview = remotePreview ?? previews[slot.id];
             return (
               <article
                 key={slot.id}
@@ -1005,7 +1141,7 @@ export default function App() {
               project={project}
               character={character}
               slot={selectedSlot}
-              preview={previews[selectedSlot.id] ?? (selectedSlot.status === 'synced' && projectBaseUrl(project) ? `${projectBaseUrl(project)}/${filenameFor(project, character, selectedSlot.number)}` : undefined)}
+              preview={(selectedSlot.status === 'synced' && projectBaseUrl(project) ? cacheBustedUrl(`${projectBaseUrl(project)}/${filenameFor(project, character, selectedSlot.number)}`, selectedSlot.remoteSha) : undefined) ?? previews[selectedSlot.id]}
               onUpdate={updateSlot}
               onUpdateProject={updateProject}
               onReplace={() => replaceInputRef.current?.click()}
@@ -1032,6 +1168,20 @@ export default function App() {
       {dialog === 'settings' && <SettingsModal project={project} character={character} repositories={repositories} data={data} onUpdate={updateProject} onUpdateCharacter={updateCharacter} onTheme={(theme) => setData((current) => ({ ...current, theme }))} onClose={() => setDialog(null)} onImportRemote={importRemoteImages} onDuplicateProject={duplicateProject} onDuplicateCharacter={duplicateCharacter} onDeleteProject={() => void deleteCurrentProject()} onDeleteCharacter={() => void deleteCurrentCharacter()} />}
 
       {dialog === 'github' && <GitHubModal user={githubUser} repositories={repositories} currentToken={token} busy={githubBusy} onConnect={connectGithub} onDisconnect={disconnectGithub} onCreate={createGithubRepository} onChoose={(repository) => updateProject((current) => ({ ...current, repository: { ...current.repository, owner: repository.owner, repo: repository.name, branch: repository.defaultBranch, private: repository.private } }))} onClose={() => setDialog(null)} />}
+
+      {dialog === 'remote' && <RemoteManagerModal
+        files={remoteFiles}
+        selected={remoteSelected}
+        busy={githubBusy}
+        onToggle={(path) => setRemoteSelected((current) => { const next = new Set(current); next.has(path) ? next.delete(path) : next.add(path); return next; })}
+        onToggleAll={() => setRemoteSelected((current) => current.size === remoteFiles.length ? new Set() : new Set(remoteFiles.map((file) => file.path)))}
+        onRefresh={() => void (async () => { setGithubBusy(true); try { await refreshRemoteImages(); } catch (error) { flash(error instanceof Error ? error.message : '원격 목록 새로고침에 실패했습니다.', 'error'); } finally { setGithubBusy(false); } })()}
+        onDelete={() => void deleteRemoteSelection()}
+        onReplace={(target, file) => void replaceRemoteFile(target, file)}
+        onRename={(target) => void renameRemoteFile(target)}
+        onSwap={() => void swapRemoteSelection()}
+        onClose={() => setDialog(null)}
+      />}
 
       {dialog === 'importPrompt' && <Modal title="기존 프롬프트 가져오기" onClose={() => setDialog(null)} wide>
         <p className="helper">기존 크랙 이미지 출력 프롬프트를 붙여넣으면 기본 경로, 파일명 규칙, 캐릭터와 상황 코드를 분석합니다.</p>
@@ -1117,6 +1267,46 @@ function PromptPanel({ project, prompt, onUpdate, onValidate, onCopy }: { projec
     </div>
     <button className="text-button" onClick={() => onCopy(generateCodeRules(project))}>코드 치환 규칙만 복사</button>
   </div>;
+}
+
+function RemoteManagerModal({ files, selected, busy, onToggle, onToggleAll, onRefresh, onDelete, onReplace, onRename, onSwap, onClose }: {
+  files: RemoteImageFile[];
+  selected: Set<string>;
+  busy: boolean;
+  onToggle: (path: string) => void;
+  onToggleAll: () => void;
+  onRefresh: () => void;
+  onDelete: () => void;
+  onReplace: (target: RemoteImageFile, file?: File) => void;
+  onRename: (target: RemoteImageFile) => void;
+  onSwap: () => void;
+  onClose: () => void;
+}) {
+  return <Modal title="GitHub 원격 이미지 관리" onClose={onClose} wide>
+    <div className="remote-manager-head">
+      <div><strong>{files.length}개 원격 이미지</strong><small>삭제·교체·이름 변경은 최신 SHA 확인 후 Git 커밋으로 적용됩니다.</small></div>
+      <div className="remote-manager-actions">
+        <button className="button ghost" onClick={onRefresh} disabled={busy}>↻ 새로고침</button>
+        <button className="button ghost" onClick={onSwap} disabled={busy || selected.size !== 2}>⇄ 2개 교환</button>
+        <button className="button danger-ghost" onClick={onDelete} disabled={busy || !selected.size}>선택 {selected.size || ''}개 삭제</button>
+      </div>
+    </div>
+    <label className="remote-select-all"><input type="checkbox" checked={files.length > 0 && selected.size === files.length} onChange={onToggleAll} /> 전체 선택</label>
+    {files.length ? <div className="remote-grid">
+      {files.map((file) => <article className={`remote-card ${selected.has(file.path) ? 'selected' : ''}`} key={file.path}>
+        <div className="remote-thumb">
+          {file.download_url ? <img src={`${file.download_url}${file.download_url.includes('?') ? '&' : '?'}v=${file.sha}`} alt={file.name} /> : <span>이미지</span>}
+          <label><input type="checkbox" checked={selected.has(file.path)} onChange={() => onToggle(file.path)} /> 선택</label>
+        </div>
+        <div className="remote-info"><strong title={file.path}>{file.name}</strong><small>{file.path}</small>{file.size ? <small>{formatBytes(file.size)}</small> : null}</div>
+        <div className="remote-card-actions">
+          <label className="button ghost">교체<input hidden type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => { onReplace(file, event.target.files?.[0]); event.target.value = ''; }} /></label>
+          <button className="button ghost" onClick={() => onRename(file)}>이름·코드</button>
+        </div>
+      </article>)}
+    </div> : <div className="remote-empty">GitHub 경로에 업로드된 이미지가 없습니다.</div>}
+    <div className="modal-actions"><button className="button primary" onClick={onClose}>완료</button></div>
+  </Modal>;
 }
 
 function Modal({ title, children, onClose, wide = false }: { title: string; children: React.ReactNode; onClose: () => void; wide?: boolean }) {

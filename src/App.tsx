@@ -1,0 +1,1009 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import JSZip from 'jszip';
+import type { AppData, Character, GitHubRepository, GitHubUser, ImageSlot, Project, SyncStatus } from './types';
+import { DEFAULT_PROMPT_TEMPLATE, DEFAULT_SITUATIONS } from './types';
+import { deleteBlob, getBlob, loadAppData, putBlob, saveAppData } from './lib/storage';
+import { convertImage, isSupportedImage } from './lib/images';
+import { GitHubClient } from './lib/github';
+import { generateCodeRules, generatePrompt, imageMarkdown, parseExistingPrompt } from './lib/prompt';
+import {
+  downloadBlob,
+  filenameFor,
+  formatBytes,
+  nextCharacterCode,
+  projectBaseUrl,
+  uid,
+  validateProject,
+} from './lib/utils';
+
+const STATUS: Record<SyncStatus, { label: string; tone: string }> = {
+  local: { label: '미업로드', tone: 'neutral' },
+  synced: { label: '업로드 완료', tone: 'success' },
+  modified: { label: '수정됨', tone: 'warning' },
+  uploading: { label: '업로드 중', tone: 'info' },
+  failed: { label: '업로드 실패', tone: 'danger' },
+  'remote-changed': { label: '원격 변경', tone: 'danger' },
+  'pending-delete': { label: '삭제 예정', tone: 'warning' },
+};
+
+function createCharacter(name = '새 캐릭터', code = 'A'): Character {
+  return {
+    id: uid(),
+    name,
+    code,
+    slots: Object.entries(DEFAULT_SITUATIONS).map(([number, situation]) => ({
+      id: uid(),
+      number: Number(number),
+      situation,
+      status: 'local' as const,
+    })),
+  };
+}
+
+function createProject(name = '첫 프로젝트'): Project {
+  const character = createCharacter();
+  const now = new Date().toISOString();
+  return {
+    id: uid(),
+    name,
+    createdAt: now,
+    updatedAt: now,
+    repository: { owner: '', repo: '', branch: 'main', path: '' },
+    urlMode: 'raw',
+    customBaseUrl: '',
+    filenameRule: '{char}{number}.{ext}',
+    conversion: { format: 'jpeg', quality: 0.88, maxWidth: 2048, maxHeight: 2048, keepOriginalSize: false },
+    codeMode: 'shared',
+    characters: [character],
+    sharedSituations: { ...DEFAULT_SITUATIONS },
+    promptTemplate: DEFAULT_PROMPT_TEMPLATE,
+    compactPrompt: true,
+    onlyUploaded: false,
+  };
+}
+
+function initialData(): AppData {
+  const stored = loadAppData();
+  if (stored?.projects.length) return stored;
+  const project = createProject();
+  return {
+    version: 1,
+    projects: [project],
+    activeProjectId: project.id,
+    activeCharacterId: project.characters[0].id,
+    presets: [{ id: uid(), name: '기본 감정 세트', situations: { ...DEFAULT_SITUATIONS } }],
+    theme: 'system',
+  };
+}
+
+type DialogName = 'project' | 'settings' | 'github' | 'importPrompt' | 'backup' | 'preset' | null;
+
+export default function App() {
+  const [data, setData] = useState<AppData>(initialData);
+  const [selectedSlotId, setSelectedSlotId] = useState<string>('');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [previews, setPreviews] = useState<Record<string, string>>({});
+  const [dialog, setDialog] = useState<DialogName>(null);
+  const [notice, setNotice] = useState<{ message: string; tone: 'ok' | 'error' } | null>(null);
+  const [search, setSearch] = useState('');
+  const [view, setView] = useState<'grid' | 'list'>('grid');
+  const [thumbnailSize, setThumbnailSize] = useState(184);
+  const [rightPanel, setRightPanel] = useState<'inspector' | 'prompt'>('inspector');
+  const [rightOpen, setRightOpen] = useState(true);
+  const [processing, setProcessing] = useState(false);
+  const [draggedSlotId, setDraggedSlotId] = useState('');
+  const [token, setToken] = useState(() => sessionStorage.getItem('crack-image-manager:github-token') ?? '');
+  const [githubUser, setGithubUser] = useState<GitHubUser | null>(null);
+  const [repositories, setRepositories] = useState<GitHubRepository[]>([]);
+  const [githubBusy, setGithubBusy] = useState(false);
+  const [promptImportText, setPromptImportText] = useState('');
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const replaceInputRef = useRef<HTMLInputElement>(null);
+  const backupInputRef = useRef<HTMLInputElement>(null);
+  const presetInputRef = useRef<HTMLInputElement>(null);
+
+  const project = data.projects.find((item) => item.id === data.activeProjectId) ?? data.projects[0];
+  const character = project?.characters.find((item) => item.id === data.activeCharacterId) ?? project?.characters[0];
+  const selectedSlot = character?.slots.find((item) => item.id === selectedSlotId);
+  const client = useMemo(() => (token ? new GitHubClient(token) : null), [token]);
+  const prompt = useMemo(() => (project ? generatePrompt(project) : ''), [project]);
+
+  useEffect(() => saveAppData(data), [data]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.theme = data.theme;
+  }, [data.theme]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const urls: string[] = [];
+    async function hydrate() {
+      if (!character) return;
+      const entries: Array<[string, string]> = [];
+      for (const slot of character.slots) {
+        if (!slot.convertedBlobId) continue;
+        const blob = await getBlob(slot.convertedBlobId);
+        if (blob && !cancelled) {
+          const url = URL.createObjectURL(blob);
+          urls.push(url);
+          entries.push([slot.id, url]);
+        }
+      }
+      if (!cancelled) setPreviews(Object.fromEntries(entries));
+    }
+    setPreviews({});
+    void hydrate();
+    return () => {
+      cancelled = true;
+      urls.forEach(URL.revokeObjectURL);
+    };
+  }, [character?.id, character?.slots.map((slot) => slot.convertedBlobId).join('|')]);
+
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      if ((event.target as HTMLElement)?.matches('input, textarea, [contenteditable="true"]')) return;
+      const files = Array.from(event.clipboardData?.files ?? []).filter(isSupportedImage);
+      if (files.length) void importFiles(files);
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  });
+
+  function flash(message: string, tone: 'ok' | 'error' = 'ok') {
+    setNotice({ message, tone });
+    window.setTimeout(() => setNotice(null), 3600);
+  }
+
+  function updateProject(updater: (current: Project) => Project) {
+    setData((current) => ({
+      ...current,
+      projects: current.projects.map((item) =>
+        item.id === current.activeProjectId ? { ...updater(item), updatedAt: new Date().toISOString() } : item,
+      ),
+    }));
+  }
+
+  function updateCharacter(updater: (current: Character) => Character) {
+    updateProject((current) => ({
+      ...current,
+      characters: current.characters.map((item) => (item.id === data.activeCharacterId ? updater(item) : item)),
+    }));
+  }
+
+  function updateSlot(id: string, patch: Partial<ImageSlot>) {
+    updateCharacter((current) => ({
+      ...current,
+      slots: current.slots.map((slot) => (slot.id === id ? { ...slot, ...patch } : slot)),
+    }));
+  }
+
+  async function processFile(file: File, slot: ImageSlot): Promise<ImageSlot> {
+    if (!isSupportedImage(file)) throw new Error(`${file.name}: PNG, JPG, JPEG, WEBP만 지원합니다.`);
+    const originalBlobId = uid();
+    const convertedBlobId = uid();
+    const converted = await convertImage(file, project.conversion);
+    await Promise.all([putBlob(originalBlobId, file), putBlob(convertedBlobId, converted.blob)]);
+    return {
+      ...slot,
+      originalName: file.name,
+      originalBlobId,
+      convertedBlobId,
+      originalSize: file.size,
+      convertedSize: converted.blob.size,
+      width: converted.width,
+      height: converted.height,
+      status: slot.status === 'synced' ? 'modified' : 'local',
+    };
+  }
+
+  async function importFiles(files: File[]) {
+    if (!character || processing) return;
+    setProcessing(true);
+    try {
+      const slots = [...character.slots];
+      const emptySlots = slots.filter((slot) => !slot.convertedBlobId);
+      let nextNumber = Math.max(0, ...slots.map((slot) => slot.number)) + 1;
+      for (let index = 0; index < files.length; index += 1) {
+        const target = emptySlots[index] ?? {
+          id: uid(),
+          number: nextNumber++,
+          situation: '',
+          status: 'local' as const,
+        };
+        const processed = await processFile(files[index], target);
+        const existingIndex = slots.findIndex((slot) => slot.id === target.id);
+        if (existingIndex >= 0) slots[existingIndex] = processed;
+        else slots.push(processed);
+      }
+      updateCharacter((current) => ({ ...current, slots }));
+      flash(`${files.length}개 이미지를 변환하고 저장했습니다.`);
+    } catch (error) {
+      flash(error instanceof Error ? error.message : '이미지 처리 중 오류가 발생했습니다.', 'error');
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  async function replaceSelected(file?: File) {
+    if (!file || !selectedSlot) return;
+    setProcessing(true);
+    try {
+      const processed = await processFile(file, selectedSlot);
+      await Promise.all([deleteBlob(selectedSlot.originalBlobId), deleteBlob(selectedSlot.convertedBlobId)]);
+      updateSlot(selectedSlot.id, processed);
+      flash('이미지를 교체했습니다. 파일명과 URL은 유지됩니다.');
+    } catch (error) {
+      flash(error instanceof Error ? error.message : '이미지 교체에 실패했습니다.', 'error');
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  function addEmptySlot() {
+    const number = Math.max(0, ...character.slots.map((slot) => slot.number)) + 1;
+    const slot: ImageSlot = { id: uid(), number, situation: project.sharedSituations[number] ?? '', status: 'local' };
+    updateCharacter((current) => ({ ...current, slots: [...current.slots, slot] }));
+    setSelectedSlotId(slot.id);
+  }
+
+  async function removeSlots(ids: Set<string>) {
+    if (!ids.size || !window.confirm(`${ids.size}개 슬롯을 삭제할까요? 업로드된 원격 이미지는 자동 삭제하지 않습니다.`)) return;
+    const targets = character.slots.filter((slot) => ids.has(slot.id));
+    await Promise.all(targets.flatMap((slot) => [deleteBlob(slot.originalBlobId), deleteBlob(slot.convertedBlobId)]));
+    updateCharacter((current) => ({ ...current, slots: current.slots.filter((slot) => !ids.has(slot.id)) }));
+    setSelectedIds(new Set());
+    if (ids.has(selectedSlotId)) setSelectedSlotId('');
+    flash(`${ids.size}개 슬롯을 삭제했습니다.`);
+  }
+
+  async function reconvertSelected() {
+    const ids = selectedIds.size ? selectedIds : new Set(selectedSlotId ? [selectedSlotId] : []);
+    if (!ids.size) return;
+    setProcessing(true);
+    try {
+      const changed = new Map<string, ImageSlot>();
+      for (const slot of character.slots.filter((item) => ids.has(item.id))) {
+        const original = await getBlob(slot.originalBlobId);
+        if (!original) continue;
+        const converted = await convertImage(original, project.conversion);
+        const convertedBlobId = uid();
+        await putBlob(convertedBlobId, converted.blob);
+        await deleteBlob(slot.convertedBlobId);
+        changed.set(slot.id, {
+          ...slot,
+          convertedBlobId,
+          convertedSize: converted.blob.size,
+          width: converted.width,
+          height: converted.height,
+          status: slot.status === 'synced' ? 'modified' : 'local',
+        });
+      }
+      updateCharacter((current) => ({
+        ...current,
+        slots: current.slots.map((slot) => changed.get(slot.id) ?? slot),
+      }));
+      flash(`${changed.size}개 이미지를 다시 변환했습니다.`);
+    } catch (error) {
+      flash(error instanceof Error ? error.message : '이미지 변환에 실패했습니다.', 'error');
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  function addProject() {
+    const next = createProject(`프로젝트 ${data.projects.length + 1}`);
+    setData((current) => ({
+      ...current,
+      projects: [...current.projects, next],
+      activeProjectId: next.id,
+      activeCharacterId: next.characters[0].id,
+    }));
+    setDialog('project');
+  }
+
+  function duplicateProject() {
+    const clone: Project = JSON.parse(JSON.stringify(project));
+    clone.id = uid();
+    clone.name = `${project.name} 복사본`;
+    clone.createdAt = new Date().toISOString();
+    clone.updatedAt = clone.createdAt;
+    clone.characters = clone.characters.map((item) => ({
+      ...item,
+      id: uid(),
+      slots: item.slots.map((slot) => ({ ...slot, id: uid(), status: slot.convertedBlobId ? 'local' : slot.status })),
+    }));
+    setData((current) => ({
+      ...current,
+      projects: [...current.projects, clone],
+      activeProjectId: clone.id,
+      activeCharacterId: clone.characters[0].id,
+    }));
+    flash('프로젝트를 복제했습니다. 로컬 이미지 데이터는 공유하되 원격 상태는 초기화했습니다.');
+  }
+
+  function addCharacter() {
+    const next = createCharacter(`캐릭터 ${project.characters.length + 1}`, nextCharacterCode(project.characters));
+    updateProject((current) => ({ ...current, characters: [...current.characters, next] }));
+    setData((current) => ({ ...current, activeCharacterId: next.id }));
+  }
+
+  function duplicateCharacter() {
+    const next: Character = {
+      ...character,
+      id: uid(),
+      name: `${character.name} 복사본`,
+      code: nextCharacterCode(project.characters),
+      slots: character.slots.map((slot) => ({ ...slot, id: uid(), status: slot.convertedBlobId ? 'local' : slot.status })),
+    };
+    updateProject((current) => ({ ...current, characters: [...current.characters, next] }));
+    setData((current) => ({ ...current, activeCharacterId: next.id }));
+  }
+
+  async function deleteCurrentProject() {
+    if (!window.confirm(`“${project.name}” 프로젝트와 로컬 이미지를 삭제할까요? 이 작업은 되돌릴 수 없습니다.`)) return;
+    let remaining = data.projects.filter((item) => item.id !== project.id);
+    if (!remaining.length) remaining = [createProject()];
+    const referenced = new Set(remaining.flatMap((item) => item.characters.flatMap((entry) => entry.slots.flatMap((slot) => [slot.originalBlobId, slot.convertedBlobId].filter(Boolean) as string[]))));
+    const removing = new Set(project.characters.flatMap((entry) => entry.slots.flatMap((slot) => [slot.originalBlobId, slot.convertedBlobId].filter(Boolean) as string[])));
+    await Promise.all(Array.from(removing).filter((id) => !referenced.has(id)).map(deleteBlob));
+    setData((current) => ({
+      ...current,
+      projects: remaining,
+      activeProjectId: remaining[0].id,
+      activeCharacterId: remaining[0].characters[0]?.id ?? '',
+    }));
+    setDialog(null);
+    flash('프로젝트를 삭제했습니다.');
+  }
+
+  async function deleteCurrentCharacter() {
+    if (project.characters.length <= 1) return flash('프로젝트에는 최소 한 명의 캐릭터가 필요합니다.', 'error');
+    if (!window.confirm(`“${character.name}” 캐릭터와 로컬 이미지를 삭제할까요?`)) return;
+    const otherProjects = data.projects.filter((item) => item.id !== project.id);
+    const remainingCharacters = project.characters.filter((item) => item.id !== character.id);
+    const referenced = new Set([
+      ...otherProjects.flatMap((item) => item.characters.flatMap((entry) => entry.slots.flatMap((slot) => [slot.originalBlobId, slot.convertedBlobId].filter(Boolean) as string[]))),
+      ...remainingCharacters.flatMap((entry) => entry.slots.flatMap((slot) => [slot.originalBlobId, slot.convertedBlobId].filter(Boolean) as string[])),
+    ]);
+    const removing = new Set(character.slots.flatMap((slot) => [slot.originalBlobId, slot.convertedBlobId].filter(Boolean) as string[]));
+    await Promise.all(Array.from(removing).filter((id) => !referenced.has(id)).map(deleteBlob));
+    updateProject((current) => ({ ...current, characters: current.characters.filter((item) => item.id !== character.id) }));
+    setData((current) => ({ ...current, activeCharacterId: remainingCharacters[0].id }));
+    setDialog(null);
+    flash('캐릭터를 삭제했습니다.');
+  }
+
+  function saveCurrentPreset() {
+    const name = window.prompt('새 프리셋 이름을 입력하세요.', `${project.name} 상황`);
+    if (!name?.trim()) return;
+    const situations = project.codeMode === 'shared'
+      ? { ...project.sharedSituations }
+      : Object.fromEntries(character.slots.map((slot) => [slot.number, slot.situation]));
+    setData((current) => ({ ...current, presets: [...current.presets, { id: uid(), name: name.trim(), situations }] }));
+    flash('현재 상황 코드를 프리셋으로 저장했습니다.');
+  }
+
+  function applyPreset(preset: AppData['presets'][number]) {
+    if (project.codeMode === 'shared') {
+      updateProject((current) => ({ ...current, sharedSituations: { ...preset.situations } }));
+    } else {
+      updateCharacter((current) => ({
+        ...current,
+        slots: Object.entries(preset.situations).map(([number, situation]) => {
+          const existing = current.slots.find((slot) => slot.number === Number(number));
+          return existing ? { ...existing, situation } : { id: uid(), number: Number(number), situation, status: 'local' as const };
+        }),
+      }));
+    }
+    flash(`“${preset.name}” 프리셋을 적용했습니다.`);
+  }
+
+  function exportPresets() {
+    downloadBlob(new Blob([JSON.stringify({ version: 1, presets: data.presets }, null, 2)], { type: 'application/json' }), 'crack-image-presets.json');
+  }
+
+  async function importPresets(file?: File) {
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text()) as { version?: number; presets?: AppData['presets'] };
+      if (parsed.version !== 1 || !Array.isArray(parsed.presets)) throw new Error('올바른 프리셋 JSON이 아닙니다.');
+      const valid = parsed.presets.filter((item) => item && typeof item.name === 'string' && typeof item.situations === 'object').map((item) => ({ ...item, id: uid() }));
+      setData((current) => ({ ...current, presets: [...current.presets, ...valid] }));
+      flash(`${valid.length}개 프리셋을 가져왔습니다.`);
+    } catch (error) {
+      flash(error instanceof Error ? error.message : '프리셋을 읽지 못했습니다.', 'error');
+    }
+  }
+
+  async function connectGithub(value: string, remember: boolean) {
+    if (!value.trim()) return;
+    setGithubBusy(true);
+    try {
+      const nextClient = new GitHubClient(value.trim());
+      const [user, repos] = await Promise.all([nextClient.getUser(), nextClient.listRepositories()]);
+      setToken(value.trim());
+      setGithubUser(user);
+      setRepositories(repos);
+      if (remember) sessionStorage.setItem('crack-image-manager:github-token', value.trim());
+      else sessionStorage.removeItem('crack-image-manager:github-token');
+      flash(`${user.login} 계정에 연결했습니다.`);
+    } catch (error) {
+      flash(error instanceof Error ? error.message : 'GitHub 연결에 실패했습니다.', 'error');
+    } finally {
+      setGithubBusy(false);
+    }
+  }
+
+  function disconnectGithub() {
+    setToken('');
+    setGithubUser(null);
+    setRepositories([]);
+    sessionStorage.removeItem('crack-image-manager:github-token');
+    flash('GitHub 연결을 해제했습니다. 프로젝트 설정은 유지됩니다.');
+  }
+
+  async function uploadChanged() {
+    if (!client) return setDialog('github');
+    const errors = validateProject(project);
+    if (errors.length) return flash(errors[0], 'error');
+    if (!project.repository.owner || !project.repository.repo) return flash('프로젝트 설정에서 업로드 레포지토리를 선택하세요.', 'error');
+    const targets = project.characters.flatMap((item) =>
+      item.slots
+        .filter((slot) => slot.convertedBlobId && ['local', 'modified', 'failed'].includes(slot.status))
+        .map((slot) => ({ character: item, slot })),
+    );
+    if (!targets.length) return flash('업로드할 변경 이미지가 없습니다.', 'error');
+    const summary = targets.slice(0, 8).map(({ character: item, slot }) => filenameFor(project, item, slot.number)).join('\n');
+    if (!window.confirm(`${targets.length}개 이미지를 하나의 커밋으로 업로드합니다.\n\n${summary}${targets.length > 8 ? '\n…' : ''}`)) return;
+    setProcessing(true);
+    const ids = new Set(targets.map(({ slot }) => slot.id));
+    updateProject((current) => ({
+      ...current,
+      characters: current.characters.map((item) => ({
+        ...item,
+        slots: item.slots.map((slot) => (ids.has(slot.id) ? { ...slot, status: 'uploading' as const } : slot)),
+      })),
+    }));
+    try {
+      const files = [];
+      for (const target of targets) {
+        const blob = await getBlob(target.slot.convertedBlobId);
+        if (!blob) throw new Error(`${target.slot.originalName ?? target.slot.number} 이미지 데이터를 찾을 수 없습니다.`);
+        files.push({
+          path: filenameFor(project, target.character, target.slot.number),
+          blob,
+          expectedSha: target.slot.remoteSha,
+        });
+      }
+      await client.uploadFilesAtomic(project.repository, files, `Update ${project.name} images`);
+      const remoteFiles = await client.listImages(project.repository).catch(() => []);
+      const shaByName = new Map(remoteFiles.map((file) => [file.name, file.sha]));
+      updateProject((current) => ({
+        ...current,
+        lastSyncAt: new Date().toISOString(),
+        characters: current.characters.map((item) => ({
+          ...item,
+          slots: item.slots.map((slot) =>
+            ids.has(slot.id)
+              ? {
+                  ...slot,
+                  status: 'synced' as const,
+                  remoteSha: shaByName.get(filenameFor(current, item, slot.number)) ?? slot.remoteSha,
+                  remoteUpdatedAt: new Date().toISOString(),
+                }
+              : slot,
+          ),
+        })),
+      }));
+      flash(`${targets.length}개 이미지를 업로드했습니다.`);
+    } catch (error) {
+      updateProject((current) => ({
+        ...current,
+        characters: current.characters.map((item) => ({
+          ...item,
+          slots: item.slots.map((slot) => (ids.has(slot.id) ? { ...slot, status: 'failed' as const } : slot)),
+        })),
+      }));
+      flash(error instanceof Error ? error.message : '업로드에 실패했습니다.', 'error');
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  function filenameRegex(current: Project) {
+    const escaped = current.filenameRule.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const source = escaped
+      .replace('\\{char\\}', '(?<char>[A-Za-z][A-Za-z0-9]*)')
+      .replace('\\{number\\}', '(?<number>\\d+)')
+      .replace('\\{ext\\}', '(?<ext>png|jpe?g|webp)');
+    return new RegExp(`^${source}$`, 'i');
+  }
+
+  async function importRemoteImages() {
+    if (!client) return setDialog('github');
+    setProcessing(true);
+    try {
+      const files = await client.listImages(project.repository);
+      const regex = filenameRegex(project);
+      const matches = files.map((file) => ({ file, match: file.name.match(regex) })).filter((item) => item.match?.groups);
+      updateProject((current) => {
+        const characters = [...current.characters];
+        for (const { file, match } of matches) {
+          const code = match!.groups!.char.toUpperCase();
+          const number = Number(match!.groups!.number);
+          let target = characters.find((item) => item.code.toUpperCase() === code);
+          if (!target) {
+            target = { id: uid(), name: `캐릭터 ${code}`, code, slots: [] };
+            characters.push(target);
+          }
+          const existing = target.slots.find((slot) => slot.number === number);
+          const imported: ImageSlot = {
+            ...(existing ?? { id: uid(), number, situation: current.sharedSituations[number] ?? '' }),
+            status: 'synced',
+            remoteSha: file.sha,
+            remoteUpdatedAt: new Date().toISOString(),
+          };
+          target.slots = existing
+            ? target.slots.map((slot) => (slot.id === existing.id ? imported : slot))
+            : [...target.slots, imported].sort((a, b) => a.number - b.number);
+        }
+        return { ...current, characters, lastSyncAt: new Date().toISOString() };
+      });
+      flash(`${matches.length}개 원격 이미지를 파일명 규칙으로 연결했습니다.`);
+    } catch (error) {
+      flash(error instanceof Error ? error.message : '원격 이미지 조회에 실패했습니다.', 'error');
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  async function exportZip() {
+    setProcessing(true);
+    try {
+      const zip = new JSZip();
+      let count = 0;
+      for (const item of project.characters) {
+        for (const slot of item.slots) {
+          const blob = await getBlob(slot.convertedBlobId);
+          if (!blob) continue;
+          zip.file(filenameFor(project, item, slot.number), blob);
+          count += 1;
+        }
+      }
+      zip.file('crack-prompt.txt', generatePrompt(project));
+      zip.file('project.json', JSON.stringify({ version: 1, project }, null, 2));
+      downloadBlob(await zip.generateAsync({ type: 'blob' }), `${project.name.replace(/[\\/:*?"<>|]/g, '_')}.zip`);
+      flash(`${count}개 이미지와 프롬프트를 ZIP으로 내보냈습니다.`);
+    } catch (error) {
+      flash(error instanceof Error ? error.message : 'ZIP 생성에 실패했습니다.', 'error');
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  function exportBackup(all: boolean) {
+    const payload = all ? data : { version: 1, project };
+    downloadBlob(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }), all ? 'crack-image-manager-backup.json' : `${project.name}.json`);
+  }
+
+  async function importBackup(file?: File) {
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text()) as AppData | { version: number; project: Project };
+      if (parsed.version !== 1) throw new Error('지원하지 않는 백업 버전입니다.');
+      if ('project' in parsed) {
+        const imported = { ...parsed.project, id: uid(), name: `${parsed.project.name} 가져옴` };
+        setData((current) => ({
+          ...current,
+          projects: [...current.projects, imported],
+          activeProjectId: imported.id,
+          activeCharacterId: imported.characters[0]?.id ?? '',
+        }));
+      } else {
+        if (!Array.isArray(parsed.projects)) throw new Error('올바른 전체 백업 파일이 아닙니다.');
+        setData(parsed);
+      }
+      flash('백업 설정을 가져왔습니다. 보안상 이미지 원본과 GitHub 토큰은 백업에 포함되지 않습니다.');
+    } catch (error) {
+      flash(error instanceof Error ? error.message : '백업 파일을 읽지 못했습니다.', 'error');
+    }
+  }
+
+  function applyParsedPrompt() {
+    const parsed = parseExistingPrompt(promptImportText);
+    if (!parsed.characters.length && !parsed.baseUrl && !Object.keys(parsed.sharedSituations).length) {
+      return flash('프롬프트에서 가져올 정보를 찾지 못했습니다.', 'error');
+    }
+    updateProject((current) => {
+      const shared = Object.keys(parsed.sharedSituations).length ? parsed.sharedSituations : current.sharedSituations;
+      const characters = parsed.characters.map(({ code, name }) => {
+        const existing = current.characters.find((item) => item.code.toUpperCase() === code);
+        const situations = Object.keys(parsed.individualSituations[code] ?? {}).length
+          ? parsed.individualSituations[code]
+          : shared;
+        return {
+          ...(existing ?? { id: uid(), slots: [] }),
+          code,
+          name,
+          slots: Object.entries(situations).map(([number, situation]) => {
+            const old = existing?.slots.find((slot) => slot.number === Number(number));
+            return old ? { ...old, situation } : { id: uid(), number: Number(number), situation, status: 'local' as const };
+          }),
+        };
+      });
+      const inferredCustom = parsed.baseUrl && !parsed.baseUrl.includes('raw.githubusercontent.com') && !parsed.baseUrl.includes('.github.io');
+      return {
+        ...current,
+        characters: characters.length ? characters : current.characters,
+        sharedSituations: shared,
+        codeMode: Object.keys(parsed.individualSituations).length ? 'individual' : current.codeMode,
+        filenameRule: parsed.filenameRule ?? current.filenameRule,
+        customBaseUrl: inferredCustom ? parsed.baseUrl! : current.customBaseUrl,
+        urlMode: inferredCustom ? 'custom' : current.urlMode,
+      };
+    });
+    setDialog(null);
+    flash('프롬프트의 캐릭터, 코드, 상황, 경로를 분석해 적용했습니다.');
+  }
+
+  function onDropSlot(targetId: string) {
+    if (!draggedSlotId || draggedSlotId === targetId) return;
+    updateCharacter((current) => {
+      const slots = [...current.slots];
+      const from = slots.findIndex((slot) => slot.id === draggedSlotId);
+      const to = slots.findIndex((slot) => slot.id === targetId);
+      const [moved] = slots.splice(from, 1);
+      slots.splice(to, 0, moved);
+      return { ...current, slots };
+    });
+    setDraggedSlotId('');
+  }
+
+  function selectProject(id: string) {
+    const next = data.projects.find((item) => item.id === id)!;
+    setData((current) => ({ ...current, activeProjectId: id, activeCharacterId: next.characters[0]?.id ?? '' }));
+    setSelectedSlotId('');
+  }
+
+  if (!project || !character) return <div className="empty-app">프로젝트 또는 캐릭터를 생성해 주세요.</div>;
+
+  const visibleSlots = character.slots.filter((slot) =>
+    `${slot.number} ${project.codeMode === 'shared' ? project.sharedSituations[slot.number] ?? slot.situation : slot.situation} ${filenameFor(project, character, slot.number)}`
+      .toLowerCase()
+      .includes(search.toLowerCase()),
+  );
+  const uploadCount = project.characters.reduce((sum, item) => sum + item.slots.filter((slot) => ['local', 'modified', 'failed'].includes(slot.status) && slot.convertedBlobId).length, 0);
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <span className="brand-mark">C</span>
+          <div><strong>Crack</strong><span>Image Manager</span></div>
+        </div>
+        <div className="side-section">
+          <div className="side-heading"><span>프로젝트</span><button className="icon-button" onClick={addProject} title="프로젝트 추가">＋</button></div>
+          <div className="side-list">
+            {data.projects.map((item) => (
+              <button key={item.id} className={`side-item ${item.id === project.id ? 'active' : ''}`} onClick={() => selectProject(item.id)}>
+                <span className="project-dot" />
+                <span className="side-label">{item.name}</span>
+                <span className="side-count">{item.characters.length}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="side-section characters">
+          <div className="side-heading"><span>캐릭터</span><button className="icon-button" onClick={addCharacter} title="캐릭터 추가">＋</button></div>
+          <div className="side-list">
+            {project.characters.map((item) => (
+              <button key={item.id} className={`side-item character-item ${item.id === character.id ? 'active' : ''}`} onClick={() => setData((current) => ({ ...current, activeCharacterId: item.id }))}>
+                <span className="code-avatar">{item.code}</span>
+                <span className="side-label">{item.name}</span>
+                <span className="side-count">{item.slots.length}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="sidebar-footer">
+          <button className={`github-status ${githubUser ? 'connected' : ''}`} onClick={() => setDialog('github')}>
+            <span className="status-dot" />
+            <span>{githubUser ? githubUser.login : 'GitHub 연결'}</span>
+            <span>›</span>
+          </button>
+          <button className="footer-link" onClick={() => setDialog('backup')}>⇅ 백업 및 복원</button>
+          <button className="footer-link" onClick={() => setDialog('settings')}>⚙ 프로젝트 설정</button>
+        </div>
+      </aside>
+
+      <main className="workspace" onDragOver={(event) => event.preventDefault()} onDrop={(event) => {
+        if (draggedSlotId) return;
+        event.preventDefault();
+        const files = Array.from(event.dataTransfer.files).filter(isSupportedImage);
+        if (files.length) void importFiles(files);
+      }}>
+        <header className="workspace-header">
+          <div>
+            <div className="eyebrow">{project.name} <span>/</span> {character.code}</div>
+            <h1>{character.name}</h1>
+          </div>
+          <div className="header-actions">
+            <button className="button secondary" onClick={exportZip} disabled={processing}>↓ ZIP 내보내기</button>
+            <button className="button primary" onClick={uploadChanged} disabled={processing}>↥ {uploadCount ? `${uploadCount}개 ` : ''}업로드</button>
+          </div>
+        </header>
+
+        <section className="toolbar">
+          <button className="button secondary" onClick={() => fileInputRef.current?.click()} disabled={processing}>＋ 이미지 추가</button>
+          <button className="button ghost" onClick={addEmptySlot}>빈 슬롯</button>
+          <button className="button ghost" onClick={() => setDialog('preset')}>프리셋</button>
+          <button className="button ghost" onClick={() => setDialog('importPrompt')}>프롬프트 가져오기</button>
+          <input ref={fileInputRef} hidden type="file" multiple accept="image/png,image/jpeg,image/webp" onChange={(event) => void importFiles(Array.from(event.target.files ?? []))} />
+          <div className="toolbar-spacer" />
+          {selectedIds.size > 0 && <>
+            <button className="button ghost" onClick={reconvertSelected}>선택 변환</button>
+            <button className="button danger-ghost" onClick={() => void removeSlots(selectedIds)}>선택 삭제</button>
+          </>}
+          <label className="search"><span>⌕</span><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="상황, 코드, 파일명 검색" /></label>
+          <div className="view-toggle">
+            <button className={view === 'grid' ? 'active' : ''} onClick={() => setView('grid')} title="그리드">▦</button>
+            <button className={view === 'list' ? 'active' : ''} onClick={() => setView('list')} title="목록">☷</button>
+          </div>
+        </section>
+
+        <div className="content-summary">
+          <label><input type="checkbox" checked={selectedIds.size > 0 && visibleSlots.every((slot) => selectedIds.has(slot.id))} onChange={(event) => setSelectedIds(event.target.checked ? new Set(visibleSlots.map((slot) => slot.id)) : new Set())} /> {visibleSlots.length}개 슬롯</label>
+          <div className="legend"><span><i className="dot local" /> 미업로드</span><span><i className="dot synced" /> 완료</span><span><i className="dot modified" /> 수정됨</span></div>
+          {view === 'grid' && <label className="size-control">작게 <input type="range" min="140" max="260" value={thumbnailSize} onChange={(event) => setThumbnailSize(Number(event.target.value))} /> 크게</label>}
+        </div>
+
+        <section className={`slot-area ${view}`} style={view === 'grid' ? { '--card-size': `${thumbnailSize}px` } as React.CSSProperties : undefined}>
+          {visibleSlots.map((slot) => {
+            const situation = project.codeMode === 'shared' ? project.sharedSituations[slot.number] ?? slot.situation : slot.situation;
+            const status = STATUS[slot.status];
+            const remotePreview = slot.status === 'synced' && projectBaseUrl(project) ? `${projectBaseUrl(project)}/${filenameFor(project, character, slot.number)}` : undefined;
+            const preview = previews[slot.id] ?? remotePreview;
+            return (
+              <article
+                key={slot.id}
+                draggable
+                onDragStart={() => setDraggedSlotId(slot.id)}
+                onDragOver={(event) => event.preventDefault()}
+                onDrop={(event) => { event.stopPropagation(); onDropSlot(slot.id); }}
+                className={`slot-card ${selectedSlotId === slot.id ? 'focused' : ''}`}
+                onClick={() => { setSelectedSlotId(slot.id); setRightOpen(true); setRightPanel('inspector'); }}
+              >
+                <div className="slot-media">
+                  {preview ? <img src={preview} alt={situation || `슬롯 ${slot.number}`} /> : <button className="empty-media" onClick={(event) => { event.stopPropagation(); setSelectedSlotId(slot.id); replaceInputRef.current?.click(); }}><span>＋</span><small>이미지 놓기</small></button>}
+                  <label className="select-box" onClick={(event) => event.stopPropagation()}><input type="checkbox" checked={selectedIds.has(slot.id)} onChange={(event) => setSelectedIds((current) => { const next = new Set(current); event.target.checked ? next.add(slot.id) : next.delete(slot.id); return next; })} /></label>
+                  <span className={`status-badge ${status.tone}`}><i />{status.label}</span>
+                  <span className="drag-handle">⠿</span>
+                </div>
+                <div className="slot-info">
+                  <div className="slot-code"><strong>{character.code}{slot.number}</strong><span>{filenameFor(project, character, slot.number)}</span></div>
+                  <input
+                    className="situation-input"
+                    value={situation}
+                    placeholder="상황 이름 입력"
+                    onClick={(event) => event.stopPropagation()}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      if (project.codeMode === 'shared') updateProject((current) => ({ ...current, sharedSituations: { ...current.sharedSituations, [slot.number]: value } }));
+                      else updateSlot(slot.id, { situation: value, status: slot.status === 'synced' ? 'modified' : slot.status });
+                    }}
+                  />
+                  <div className="slot-meta"><span>{slot.width ? `${slot.width}×${slot.height}` : '이미지 없음'}</span><span>{formatBytes(slot.convertedSize)}</span></div>
+                </div>
+              </article>
+            );
+          })}
+          <button className="add-slot-card" onClick={addEmptySlot}><span>＋</span><strong>빈 슬롯 추가</strong><small>코드는 자동으로 고정됩니다</small></button>
+        </section>
+        {visibleSlots.length === 0 && <div className="no-results">검색 결과가 없습니다.</div>}
+      </main>
+
+      <aside className={`right-panel ${rightOpen ? 'open' : 'closed'}`}>
+        <button className="panel-collapse" onClick={() => setRightOpen(!rightOpen)}>{rightOpen ? '›' : '‹'}</button>
+        {rightOpen && <>
+          <div className="panel-tabs">
+            <button className={rightPanel === 'inspector' ? 'active' : ''} onClick={() => setRightPanel('inspector')}>인스펙터</button>
+            <button className={rightPanel === 'prompt' ? 'active' : ''} onClick={() => setRightPanel('prompt')}>프롬프트</button>
+          </div>
+          {rightPanel === 'inspector' ? (
+            selectedSlot ? <Inspector
+              project={project}
+              character={character}
+              slot={selectedSlot}
+              preview={previews[selectedSlot.id] ?? (selectedSlot.status === 'synced' && projectBaseUrl(project) ? `${projectBaseUrl(project)}/${filenameFor(project, character, selectedSlot.number)}` : undefined)}
+              onUpdate={updateSlot}
+              onUpdateProject={updateProject}
+              onReplace={() => replaceInputRef.current?.click()}
+              onRemove={() => void removeSlots(new Set([selectedSlot.id]))}
+              onCopy={(text) => void navigator.clipboard.writeText(text).then(() => flash('클립보드에 복사했습니다.'))}
+            /> : <div className="panel-empty"><span>◇</span><strong>이미지 슬롯을 선택하세요</strong><p>미리보기와 코드, URL, 변환 정보를 확인할 수 있습니다.</p></div>
+          ) : <PromptPanel project={project} prompt={prompt} onUpdate={updateProject} onCopy={(text) => void navigator.clipboard.writeText(text).then(() => flash('프롬프트를 복사했습니다.'))} />}
+          <input ref={replaceInputRef} hidden type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => void replaceSelected(event.target.files?.[0])} />
+        </>}
+      </aside>
+
+      {notice && <div className={`toast ${notice.tone}`}>{notice.tone === 'ok' ? '✓' : '!'} {notice.message}</div>}
+      {processing && <div className="busy"><span className="spinner" /> 처리 중…</div>}
+
+      {dialog === 'project' && <Modal title="프로젝트 정보" onClose={() => setDialog(null)}>
+        <div className="form-grid">
+          <label className="full">프로젝트 이름<input value={project.name} onChange={(event) => updateProject((current) => ({ ...current, name: event.target.value }))} /></label>
+          <label>코드 관리 모드<select value={project.codeMode} onChange={(event) => updateProject((current) => ({ ...current, codeMode: event.target.value as Project['codeMode'] }))}><option value="shared">공통 코드</option><option value="individual">캐릭터별 코드</option></select></label>
+          <label>파일명 규칙<input value={project.filenameRule} onChange={(event) => updateProject((current) => ({ ...current, filenameRule: event.target.value }))} /></label>
+        </div>
+        <div className="modal-actions"><button className="button secondary" onClick={duplicateProject}>프로젝트 복제</button><button className="button primary" onClick={() => setDialog(null)}>완료</button></div>
+      </Modal>}
+
+      {dialog === 'settings' && <SettingsModal project={project} character={character} repositories={repositories} data={data} onUpdate={updateProject} onUpdateCharacter={updateCharacter} onTheme={(theme) => setData((current) => ({ ...current, theme }))} onClose={() => setDialog(null)} onImportRemote={importRemoteImages} onDuplicateProject={duplicateProject} onDuplicateCharacter={duplicateCharacter} onDeleteProject={() => void deleteCurrentProject()} onDeleteCharacter={() => void deleteCurrentCharacter()} />}
+
+      {dialog === 'github' && <GitHubModal user={githubUser} repositories={repositories} currentToken={token} busy={githubBusy} onConnect={connectGithub} onDisconnect={disconnectGithub} onChoose={(repository) => updateProject((current) => ({ ...current, repository: { ...current.repository, owner: repository.owner, repo: repository.name, branch: repository.defaultBranch, private: repository.private } }))} onClose={() => setDialog(null)} />}
+
+      {dialog === 'importPrompt' && <Modal title="기존 프롬프트 가져오기" onClose={() => setDialog(null)} wide>
+        <p className="helper">기존 크랙 이미지 출력 프롬프트를 붙여넣으면 기본 경로, 파일명 규칙, 캐릭터와 상황 코드를 분석합니다.</p>
+        <textarea className="import-textarea" value={promptImportText} onChange={(event) => setPromptImportText(event.target.value)} placeholder="#이미지 출력&#10;이미지 기본 경로: …&#10;A= 캐릭터 이름&#10;1= 기본" />
+        <div className="modal-actions"><button className="button secondary" onClick={() => setDialog(null)}>취소</button><button className="button primary" onClick={applyParsedPrompt}>분석하여 적용</button></div>
+      </Modal>}
+
+      {dialog === 'backup' && <Modal title="백업 및 복원" onClose={() => setDialog(null)}>
+        <div className="backup-options">
+          <button onClick={() => exportBackup(false)}><span>▱</span><strong>현재 프로젝트 내보내기</strong><small>설정과 매핑 정보 JSON</small></button>
+          <button onClick={() => exportBackup(true)}><span>▦</span><strong>전체 백업 내보내기</strong><small>모든 프로젝트와 프리셋</small></button>
+          <button onClick={() => backupInputRef.current?.click()}><span>↥</span><strong>JSON 백업 가져오기</strong><small>검증 후 새 프로젝트로 추가</small></button>
+        </div>
+        <input ref={backupInputRef} hidden type="file" accept="application/json" onChange={(event) => void importBackup(event.target.files?.[0])} />
+        <p className="security-note">GitHub 토큰과 로컬 이미지 파일은 JSON 백업에 포함되지 않습니다.</p>
+      </Modal>}
+
+      {dialog === 'preset' && <Modal title="감정 및 상황 프리셋" onClose={() => setDialog(null)}>
+        <p className="helper">상황 코드 세트를 프로젝트와 캐릭터 사이에서 재사용할 수 있습니다. 현재 코드 모드에 맞춰 적용됩니다.</p>
+        <div className="repo-list preset-list">{data.presets.map((preset) => <div className="preset-row" key={preset.id}><button onClick={() => applyPreset(preset)}><span>▤</span><strong>{preset.name}</strong><small>{Object.keys(preset.situations).length}개 코드</small></button><button className="preset-delete" title="프리셋 삭제" onClick={() => { if (window.confirm(`“${preset.name}” 프리셋을 삭제할까요?`)) setData((current) => ({ ...current, presets: current.presets.filter((item) => item.id !== preset.id) })); }}>×</button></div>)}</div>
+        <input ref={presetInputRef} hidden type="file" accept="application/json" onChange={(event) => void importPresets(event.target.files?.[0])} />
+        <div className="modal-actions split"><div><button className="button ghost" onClick={exportPresets}>JSON 내보내기</button><button className="button ghost" onClick={() => presetInputRef.current?.click()}>JSON 가져오기</button></div><button className="button primary" onClick={saveCurrentPreset}>현재 코드로 새 프리셋</button></div>
+      </Modal>}
+    </div>
+  );
+}
+
+function Inspector({ project, character, slot, preview, onUpdate, onUpdateProject, onReplace, onRemove, onCopy }: {
+  project: Project;
+  character: Character;
+  slot: ImageSlot;
+  preview?: string;
+  onUpdate: (id: string, patch: Partial<ImageSlot>) => void;
+  onUpdateProject: (updater: (project: Project) => Project) => void;
+  onReplace: () => void;
+  onRemove: () => void;
+  onCopy: (text: string) => void;
+}) {
+  const situation = project.codeMode === 'shared' ? project.sharedSituations[slot.number] ?? slot.situation : slot.situation;
+  const url = `${projectBaseUrl(project)}/${filenameFor(project, character, slot.number)}`;
+  return <div className="inspector">
+    <div className="inspector-preview">{preview ? <img src={preview} alt={situation} /> : <div>이미지 없음</div>}</div>
+    <div className="panel-section">
+      <div className="section-title">슬롯 정보 <span className={`status-badge ${STATUS[slot.status].tone}`}><i />{STATUS[slot.status].label}</span></div>
+      <label>상황명<input value={situation} onChange={(event) => {
+        if (project.codeMode === 'shared') onUpdateProject((current) => ({ ...current, sharedSituations: { ...current.sharedSituations, [slot.number]: event.target.value } }));
+        else onUpdate(slot.id, { situation: event.target.value, status: slot.status === 'synced' ? 'modified' : slot.status });
+      }} /></label>
+      <div className="split-fields"><label>캐릭터 코드<input value={character.code} disabled /></label><label>숫자 코드<input type="number" min="1" value={slot.number} onChange={(event) => onUpdate(slot.id, { number: Math.max(1, Number(event.target.value)), status: slot.status === 'synced' ? 'modified' : slot.status })} /></label></div>
+      <label>최종 파일명<div className="copy-field"><span>{filenameFor(project, character, slot.number)}</span><button onClick={() => onCopy(filenameFor(project, character, slot.number))}>복사</button></div></label>
+      <label>호스팅 URL<div className="copy-field multiline"><span>{url}</span><button onClick={() => onCopy(url)}>복사</button></div></label>
+      <button className="button secondary full" onClick={() => onCopy(imageMarkdown(project, character, slot.number))}>마크다운 복사</button>
+    </div>
+    <div className="panel-section">
+      <div className="section-title">이미지 정보</div>
+      <dl><div><dt>원본</dt><dd>{formatBytes(slot.originalSize)}</dd></div><div><dt>변환 후</dt><dd>{formatBytes(slot.convertedSize)}</dd></div><div><dt>해상도</dt><dd>{slot.width ? `${slot.width} × ${slot.height}` : '—'}</dd></div><div><dt>포맷</dt><dd>{project.conversion.format.toUpperCase()}</dd></div></dl>
+    </div>
+    <div className="inspector-actions"><button className="button secondary" onClick={onReplace}>이미지 교체</button><button className="button danger-ghost" onClick={onRemove}>슬롯 삭제</button></div>
+  </div>;
+}
+
+function PromptPanel({ project, prompt, onUpdate, onCopy }: { project: Project; prompt: string; onUpdate: (updater: (project: Project) => Project) => void; onCopy: (text: string) => void }) {
+  const [editing, setEditing] = useState(false);
+  return <div className="prompt-panel">
+    <div className="prompt-options">
+      <label><input type="checkbox" checked={project.onlyUploaded} onChange={(event) => onUpdate((current) => ({ ...current, onlyUploaded: event.target.checked }))} /> 업로드 완료 코드만</label>
+      <label><input type="checkbox" checked={project.compactPrompt} onChange={(event) => onUpdate((current) => ({ ...current, compactPrompt: event.target.checked }))} /> 공백 최소화</label>
+    </div>
+    <div className="prompt-stat"><span>실시간 미리보기</span><strong>{prompt.length.toLocaleString()}자</strong></div>
+    {editing ? <textarea className="template-editor" value={project.promptTemplate} onChange={(event) => onUpdate((current) => ({ ...current, promptTemplate: event.target.value }))} /> : <pre className="prompt-preview">{prompt}</pre>}
+    <div className="prompt-actions">
+      <button className="button secondary" onClick={() => setEditing(!editing)}>{editing ? '미리보기' : '템플릿 편집'}</button>
+      <button className="button secondary" onClick={() => downloadBlob(new Blob([prompt], { type: 'text/plain;charset=utf-8' }), `${project.name}-prompt.txt`)}>TXT</button>
+      <button className="button primary grow" onClick={() => onCopy(prompt)}>전체 복사</button>
+    </div>
+    <button className="text-button" onClick={() => onCopy(generateCodeRules(project))}>코드 치환 규칙만 복사</button>
+  </div>;
+}
+
+function Modal({ title, children, onClose, wide = false }: { title: string; children: React.ReactNode; onClose: () => void; wide?: boolean }) {
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className={`modal ${wide ? 'wide' : ''}`} role="dialog" aria-modal="true">
+      <div className="modal-header"><h2>{title}</h2><button className="icon-button" onClick={onClose}>×</button></div>
+      <div className="modal-body">{children}</div>
+    </div>
+  </div>;
+}
+
+function GitHubModal({ user, repositories, currentToken, busy, onConnect, onDisconnect, onChoose, onClose }: {
+  user: GitHubUser | null;
+  repositories: GitHubRepository[];
+  currentToken: string;
+  busy: boolean;
+  onConnect: (token: string, remember: boolean) => void;
+  onDisconnect: () => void;
+  onChoose: (repository: GitHubRepository) => void;
+  onClose: () => void;
+}) {
+  const [value, setValue] = useState(currentToken);
+  const [remember, setRemember] = useState(Boolean(sessionStorage.getItem('crack-image-manager:github-token')));
+  return <Modal title="GitHub 연결" onClose={onClose} wide>
+    {user ? <>
+      <div className="connected-user"><img src={user.avatarUrl} alt="" /><div><strong>{user.login}</strong><span>Fine-grained PAT 연결됨</span></div><button className="button danger-ghost" onClick={onDisconnect}>연결 해제</button></div>
+      <h3 className="modal-subtitle">접근 가능한 레포지토리</h3>
+      <div className="repo-list">{repositories.map((repository) => <button key={repository.fullName} onClick={() => { onChoose(repository); onClose(); }}><span>{repository.private ? '▣' : '□'}</span><strong>{repository.fullName}</strong><small>{repository.permissions?.push === false ? '읽기 전용' : repository.defaultBranch}</small></button>)}</div>
+    </> : <>
+      <p className="helper">Fine-grained PAT에는 업로드할 레포지토리의 Contents 읽기/쓰기 권한이 필요합니다. 토큰은 커밋이나 백업에 포함되지 않습니다.</p>
+      <label className="token-field">Personal Access Token<input type="password" value={value} onChange={(event) => setValue(event.target.value)} placeholder="github_pat_…" autoComplete="off" /></label>
+      <label className="check-row"><input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} /> 이 탭을 닫을 때까지 세션에 저장</label>
+      <div className="modal-actions"><button className="button secondary" onClick={onClose}>취소</button><button className="button primary" disabled={busy || !value.trim()} onClick={() => onConnect(value, remember)}>{busy ? '권한 확인 중…' : '연결 및 권한 확인'}</button></div>
+    </>}
+  </Modal>;
+}
+
+function SettingsModal({ project, character, repositories, data, onUpdate, onUpdateCharacter, onTheme, onClose, onImportRemote, onDuplicateProject, onDuplicateCharacter, onDeleteProject, onDeleteCharacter }: {
+  project: Project;
+  character: Character;
+  repositories: GitHubRepository[];
+  data: AppData;
+  onUpdate: (updater: (project: Project) => Project) => void;
+  onUpdateCharacter: (updater: (character: Character) => Character) => void;
+  onTheme: (theme: AppData['theme']) => void;
+  onClose: () => void;
+  onImportRemote: () => void;
+  onDuplicateProject: () => void;
+  onDuplicateCharacter: () => void;
+  onDeleteProject: () => void;
+  onDeleteCharacter: () => void;
+}) {
+  return <Modal title="프로젝트 설정" onClose={onClose} wide>
+    <div className="settings-columns">
+      <section><h3>기본 설정</h3><div className="form-grid">
+        <label className="full">프로젝트 이름<input value={project.name} onChange={(event) => onUpdate((current) => ({ ...current, name: event.target.value }))} /></label>
+        <label>코드 모드<select value={project.codeMode} onChange={(event) => onUpdate((current) => ({ ...current, codeMode: event.target.value as Project['codeMode'] }))}><option value="shared">공통 코드</option><option value="individual">개별 코드</option></select></label>
+        <label>파일명 규칙<input value={project.filenameRule} onChange={(event) => onUpdate((current) => ({ ...current, filenameRule: event.target.value }))} /></label>
+        <label>테마<select value={data.theme} onChange={(event) => onTheme(event.target.value as AppData['theme'])}><option value="system">시스템 설정</option><option value="light">라이트</option><option value="dark">다크</option></select></label>
+      </div></section>
+      <section><h3>이미지 변환</h3><div className="form-grid">
+        <label>출력 포맷<select value={project.conversion.format} onChange={(event) => onUpdate((current) => ({ ...current, conversion: { ...current.conversion, format: event.target.value as Project['conversion']['format'] } }))}><option value="jpeg">JPEG</option><option value="png">PNG</option><option value="webp">WEBP</option></select></label>
+        <label>품질 {Math.round(project.conversion.quality * 100)}%<input type="range" min="0.4" max="1" step="0.01" value={project.conversion.quality} onChange={(event) => onUpdate((current) => ({ ...current, conversion: { ...current.conversion, quality: Number(event.target.value) } }))} /></label>
+        <label>최대 가로<input type="number" min="64" value={project.conversion.maxWidth} onChange={(event) => onUpdate((current) => ({ ...current, conversion: { ...current.conversion, maxWidth: Number(event.target.value) } }))} /></label>
+        <label>최대 세로<input type="number" min="64" value={project.conversion.maxHeight} onChange={(event) => onUpdate((current) => ({ ...current, conversion: { ...current.conversion, maxHeight: Number(event.target.value) } }))} /></label>
+        <label className="check-row full"><input type="checkbox" checked={project.conversion.keepOriginalSize} onChange={(event) => onUpdate((current) => ({ ...current, conversion: { ...current.conversion, keepOriginalSize: event.target.checked } }))} /> 원본 해상도 유지</label>
+      </div></section>
+      <section className="full-column"><h3>현재 캐릭터</h3><div className="form-grid three">
+        <label>캐릭터 이름<input value={character.name} onChange={(event) => onUpdateCharacter((current) => ({ ...current, name: event.target.value }))} /></label>
+        <label>캐릭터 코드<input value={character.code} maxLength={8} onChange={(event) => onUpdateCharacter((current) => ({ ...current, code: event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '') }))} /></label>
+        <div className="character-settings-actions"><button className="button ghost" onClick={onDuplicateCharacter}>캐릭터 복제</button><button className="button danger-ghost" onClick={onDeleteCharacter}>캐릭터 삭제</button></div>
+      </div></section>
+      <section className="full-column"><h3>GitHub 및 URL</h3><div className="form-grid three">
+        <label>레포지토리<select value={`${project.repository.owner}/${project.repository.repo}`} onChange={(event) => { const repository = repositories.find((item) => item.fullName === event.target.value); if (repository) onUpdate((current) => ({ ...current, repository: { ...current.repository, owner: repository.owner, repo: repository.name, branch: repository.defaultBranch, private: repository.private } })); }}><option value="/">직접 입력</option>{repositories.map((item) => <option key={item.fullName}>{item.fullName}</option>)}</select></label>
+        <label>소유자<input value={project.repository.owner} onChange={(event) => onUpdate((current) => ({ ...current, repository: { ...current.repository, owner: event.target.value } }))} /></label>
+        <label>레포지토리<input value={project.repository.repo} onChange={(event) => onUpdate((current) => ({ ...current, repository: { ...current.repository, repo: event.target.value } }))} /></label>
+        <label>브랜치<input value={project.repository.branch} onChange={(event) => onUpdate((current) => ({ ...current, repository: { ...current.repository, branch: event.target.value } }))} /></label>
+        <label>이미지 폴더<input value={project.repository.path} onChange={(event) => onUpdate((current) => ({ ...current, repository: { ...current.repository, path: event.target.value } }))} placeholder="images/character" /></label>
+        <label>URL 방식<select value={project.urlMode} onChange={(event) => onUpdate((current) => ({ ...current, urlMode: event.target.value as Project['urlMode'] }))}><option value="raw">GitHub Raw</option><option value="pages">GitHub Pages</option><option value="custom">사용자 도메인</option></select></label>
+        {project.urlMode === 'custom' && <label className="full">사용자 기본 URL<input value={project.customBaseUrl} onChange={(event) => onUpdate((current) => ({ ...current, customBaseUrl: event.target.value }))} placeholder="https://example.com/images" /></label>}
+        <div className="generated-url full"><span>생성될 기본 경로</span><code>{projectBaseUrl(project) || '레포지토리 정보를 입력하세요'}</code></div>
+        {project.repository.private && <p className="warning-note full">비공개 레포지토리의 Raw URL은 외부 캐릭터챗에서 접근할 수 없습니다.</p>}
+      </div></section>
+    </div>
+    <div className="modal-actions split"><div><button className="button ghost" onClick={onDuplicateProject}>프로젝트 복제</button><button className="button danger-ghost" onClick={onDeleteProject}>프로젝트 삭제</button><button className="button ghost" onClick={onImportRemote}>원격 이미지 불러오기</button></div><button className="button primary" onClick={onClose}>설정 저장</button></div>
+  </Modal>;
+}
+

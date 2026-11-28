@@ -42,10 +42,15 @@ describe('파일명과 URL 생성', () => {
 describe('프롬프트 생성과 파싱', () => {
   it('전체 URL과 캐릭터·공통 상황 코드를 압축 형식으로 생성한다', () => {
     const result = generatePrompt(project);
-    expect(result).toContain('└https://raw.githubusercontent.com/creator/images/refs/heads/main/cast/{담당코드}_{표정/상황번호}.webp');
+    expect(result).toContain('└![](https://raw.githubusercontent.com/creator/images/refs/heads/main/cast/{담당코드}_{표정/상황번호}.webp)');
     expect(result).toContain('└A=하나');
     expect(result).toContain('└1=기본/2=미소');
     expect(result).not.toMatch(/\{(?:char|number|ext)\}/);
+  });
+
+  it('치환 URL을 마크다운 이미지 문법으로 감싼다', () => {
+    const result = generatePrompt(project);
+    expect(result).toMatch(/-치환방법\(표정\/상황이미지\)\n└!\[\]\(https:\/\/[^\n]+\.webp\)/);
   });
 
   it('업로드 완료 코드만 필터링한다', () => {

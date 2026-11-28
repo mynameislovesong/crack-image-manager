@@ -50,7 +50,7 @@ export function generateUrlTemplatePrompt(project: Project, selectedCharacterIds
     '-지정된 코드 외 임의의 코드 사용 금지',
     '',
     '-치환방법(표정/상황이미지)',
-    `└${fullImageUrlTemplate(project)}`,
+    `└![](${fullImageUrlTemplate(project)})`,
     '-담당코드',
     `└${characterCodes}`,
     '-표정/상황번호',
@@ -111,7 +111,8 @@ export interface ParsedPrompt {
 }
 
 export function parseExistingPrompt(text: string): ParsedPrompt {
-  const compactTemplate = text.match(/-치환방법\(표정\/상황이미지\)\s*\r?\n└([^\r\n]+)/)?.[1]?.trim();
+  const compactTemplateLine = text.match(/-치환방법\(표정\/상황이미지\)\s*\r?\n└([^\r\n]+)/)?.[1]?.trim();
+  const compactTemplate = compactTemplateLine?.match(/^!\[\]\((.+)\)$/)?.[1] ?? compactTemplateLine;
   const placeholderIndex = compactTemplate
     ? Math.min(...['{담당코드}', '{표정/상황번호}'].map((value) => compactTemplate.indexOf(value)).filter((value) => value >= 0))
     : -1;

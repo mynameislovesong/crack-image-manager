@@ -129,11 +129,13 @@ button:disabled { opacity: .55; cursor: wait; }
 .slot-card { min-width: 0; border: 1px solid var(--line); background: var(--panel-strong); border-radius: 10px; overflow: hidden; transition: border .15s, box-shadow .15s, transform .15s; }
 .slot-card:hover { border-color: var(--faint); transform: translateY(-1px); }
 .slot-card.focused { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent); }
+.slot-card.drop-target { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent); transform: translateY(-2px); }
 .slot-media { position: relative; aspect-ratio: 4 / 3; background: #e8e7e1; overflow: hidden; }
 :root[data-theme='dark'] .slot-media { background: #292b27; }
 .slot-media img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .empty-media { width: 100%; height: 100%; border: 0; background: linear-gradient(135deg, transparent, rgba(0,0,0,.02)); color: var(--faint); display: grid; place-content: center; gap: 5px; }
 .empty-media span { font-size: 26px; font-weight: 300; }.empty-media small { font-size: 10px; }
+.drop-hint { position: absolute; z-index: 4; inset: 0; display: grid; place-content: center; justify-items: center; gap: 6px; background: color-mix(in srgb, var(--accent) 86%, transparent); color: white; pointer-events: none; }.drop-hint span { font-size: 26px; }.drop-hint strong { font-size: 11px; }
 .select-box { position: absolute; left: 8px; top: 8px; width: 22px; height: 22px; background: color-mix(in srgb, var(--panel-strong) 85%, transparent); border-radius: 5px; display: grid; place-items: center; opacity: 0; transition: opacity .12s; }
 .slot-card:hover .select-box, .select-box:has(input:checked) { opacity: 1; }
 .slot-delete { position: absolute; z-index: 2; right: 7px; top: 7px; width: 24px; height: 24px; border: 0; border-radius: 6px; background: color-mix(in srgb, var(--panel-strong) 88%, transparent); color: var(--danger); opacity: 0; font-size: 17px; line-height: 1; box-shadow: 0 1px 4px rgba(0,0,0,.12); transition: opacity .12s; }

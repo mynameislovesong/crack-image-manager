@@ -112,6 +112,7 @@ export default function App() {
   const [data, setData] = useState<AppData>(initialData);
   const [selectedSlotId, setSelectedSlotId] = useState<string>('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [dropTargetSlotId, setDropTargetSlotId] = useState<string>('');
   const [previews, setPreviews] = useState<Record<string, string>>({});
   const [dialog, setDialog] = useState<DialogName>(null);
   const [notice, setNotice] = useState<{ message: string; tone: 'ok' | 'error' } | null>(null);
@@ -303,19 +304,27 @@ export default function App() {
     }
   }
 
-  async function replaceSelected(file?: File) {
-    if (!file || !selectedSlot) return;
+  async function replaceSlotFile(slot: ImageSlot, file: File, confirmReplace = false) {
+    if (!isSupportedImage(file)) return flash('PNG, JPG/JPEG, WEBP 이미지만 사용할 수 있습니다.', 'error');
+    if (confirmReplace && (slot.originalBlobId || slot.convertedBlobId || slot.status === 'synced')
+      && !window.confirm(`“${slot.situation || `슬롯 ${slot.number}`}” 이미지를 교체할까요?\n\nGitHub에 업로드된 원격 파일은 다음 업로드 전까지 변경되지 않습니다.`)) return;
     setProcessing(true);
     try {
-      const processed = await processFile(file, selectedSlot);
-      await Promise.all([deleteBlob(selectedSlot.originalBlobId), deleteBlob(selectedSlot.convertedBlobId)]);
-      updateSlot(selectedSlot.id, processed);
+      const processed = await processFile(file, slot);
+      await Promise.all([deleteBlob(slot.originalBlobId), deleteBlob(slot.convertedBlobId)]);
+      updateSlot(slot.id, processed);
+      setSelectedSlotId(slot.id);
       flash('이미지를 교체했습니다. 파일명과 URL은 유지됩니다.');
     } catch (error) {
       flash(error instanceof Error ? error.message : '이미지 교체에 실패했습니다.', 'error');
     } finally {
       setProcessing(false);
     }
+  }
+
+  async function replaceSelected(file?: File) {
+    if (!file || !selectedSlot) return;
+    await replaceSlotFile(selectedSlot, file);
   }
 
   function addEmptySlot() {
@@ -896,13 +905,30 @@ export default function App() {
                 key={slot.id}
                 draggable
                 onDragStart={() => setDraggedSlotId(slot.id)}
-                onDragOver={(event) => event.preventDefault()}
-                onDrop={(event) => { event.stopPropagation(); onDropSlot(slot.id); }}
-                className={`slot-card ${selectedSlotId === slot.id ? 'focused' : ''}`}
+                onDragEnter={(event) => {
+                  if (event.dataTransfer.types.includes('Files')) setDropTargetSlotId(slot.id);
+                }}
+                onDragOver={(event) => {
+                  event.preventDefault();
+                  if (event.dataTransfer.types.includes('Files')) event.dataTransfer.dropEffect = 'copy';
+                }}
+                onDragLeave={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropTargetSlotId('');
+                }}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setDropTargetSlotId('');
+                  const file = Array.from(event.dataTransfer.files).find(isSupportedImage);
+                  if (file) void replaceSlotFile(slot, file, true);
+                  else onDropSlot(slot.id);
+                }}
+                className={`slot-card ${selectedSlotId === slot.id ? 'focused' : ''} ${dropTargetSlotId === slot.id ? 'drop-target' : ''}`}
                 onClick={() => { setSelectedSlotId(slot.id); setRightOpen(true); setRightPanel('inspector'); }}
               >
                 <div className="slot-media">
                   {preview ? <img src={preview} alt={situation || `슬롯 ${slot.number}`} /> : <button className="empty-media" onClick={(event) => { event.stopPropagation(); setSelectedSlotId(slot.id); replaceInputRef.current?.click(); }}><span>＋</span><small>이미지 놓기</small></button>}
+                  {dropTargetSlotId === slot.id && <div className="drop-hint"><span>↓</span><strong>여기에 이미지 놓기</strong></div>}
                   <label className="select-box" onClick={(event) => event.stopPropagation()}><input type="checkbox" checked={selectedIds.has(slot.id)} onChange={(event) => setSelectedIds((current) => { const next = new Set(current); event.target.checked ? next.add(slot.id) : next.delete(slot.id); return next; })} /></label>
                   <span className={`status-badge ${status.tone}`}><i />{status.label}</span>
                   <button className="slot-delete" title={`${situation || `슬롯 ${slot.number}`} 삭제`} aria-label={`${situation || `슬롯 ${slot.number}`} 삭제`} onClick={(event) => { event.stopPropagation(); void removeSlots(new Set([slot.id])); }}>×</button>

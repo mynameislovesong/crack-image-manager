@@ -442,7 +442,7 @@ export default function App() {
 
   async function deleteCurrentCharacter() {
     if (project.characters.length <= 1) return flash('프로젝트에는 최소 한 명의 캐릭터가 필요합니다.', 'error');
-    if (!window.confirm(`“${character.name}” 캐릭터와 로컬 이미지를 삭제할까요?`)) return;
+    if (!window.confirm(`“${character.name}” 캐릭터와 슬롯, 로컬 이미지를 모두 삭제할까요?\n\nGitHub에 업로드된 파일은 자동 삭제하지 않습니다.`)) return;
     const otherProjects = data.projects.filter((item) => item.id !== project.id);
     const remainingCharacters = project.characters.filter((item) => item.id !== character.id);
     const referenced = new Set([
@@ -453,6 +453,8 @@ export default function App() {
     await Promise.all(Array.from(removing).filter((id) => !referenced.has(id)).map(deleteBlob));
     updateProject((current) => ({ ...current, characters: current.characters.filter((item) => item.id !== character.id) }));
     setData((current) => ({ ...current, activeCharacterId: remainingCharacters[0].id }));
+    setSelectedSlotId('');
+    setSelectedIds(new Set());
     setDialog(null);
     flash('캐릭터를 삭제했습니다.');
   }
@@ -848,6 +850,11 @@ export default function App() {
             />
           </div>
           <div className="header-actions">
+            <button
+              className="button danger-ghost"
+              onClick={() => void deleteCurrentCharacter()}
+              title={project.characters.length <= 1 ? '캐릭터를 하나 더 만든 뒤 삭제할 수 있습니다.' : `${character.name} 캐릭터 삭제`}
+            >캐릭터 삭제</button>
             <button className="button secondary" onClick={exportZip} disabled={processing}>↓ ZIP 내보내기</button>
             <button className="button primary" onClick={uploadChanged} disabled={processing}>↥ {uploadCount ? `${uploadCount}개 ` : ''}업로드</button>
           </div>

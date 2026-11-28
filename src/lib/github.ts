@@ -210,9 +210,13 @@ export class GitHubClient {
   }
 
   async renameFile(settings: RepositorySettings, file: { path: string; sha: string; nextPath: string }, message: string) {
+    return this.renameFiles(settings, [file], message);
+  }
+
+  async renameFiles(settings: RepositorySettings, files: Array<{ path: string; sha: string; nextPath: string }>, message: string) {
     return this.applyChangesAtomic(settings, [
-      { kind: 'write', path: file.nextPath, sha: file.sha, mustNotExist: true },
-      { kind: 'delete', path: file.path, expectedSha: file.sha },
+      ...files.map((file) => ({ kind: 'write' as const, path: file.nextPath, sha: file.sha, mustNotExist: true })),
+      ...files.map((file) => ({ kind: 'delete' as const, path: file.path, expectedSha: file.sha })),
     ], message);
   }
 

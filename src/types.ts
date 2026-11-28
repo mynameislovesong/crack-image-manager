@@ -74,9 +74,16 @@ export interface AppData {
   projects: Project[];
   activeProjectId: string;
   activeCharacterId: string;
-  presets: Array<{ id: string; name: string; situations: Record<number, string> }>;
+  presets: SlotPreset[];
   keywordLibrary: KeywordLibrary;
   theme: 'light' | 'dark' | 'system';
+}
+
+export interface SlotPreset {
+  id: string;
+  name: string;
+  situations: Record<number, string>;
+  order: number[];
 }
 
 export interface KeywordCategory {

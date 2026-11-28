@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
-import type { AppData, Character, GitHubRepository, GitHubUser, ImageSlot, KeywordLibrary, KeywordPreset, Project, SyncStatus } from './types';
+import type { AppData, Character, GitHubRepository, GitHubUser, ImageSlot, KeywordLibrary, KeywordPreset, Project, SlotPreset, SyncStatus } from './types';
 import { DEFAULT_SITUATIONS } from './types';
 import defaultKeywordData from './data/default-keyword-library.json';
 import { deleteBlob, getBlob, loadAppData, putBlob, saveAppData } from './lib/storage';
 import { convertImage, isSupportedImage } from './lib/images';
 import { GitHubClient, type RemoteImageFile } from './lib/github';
 import { generateCodeRules, generatePrompt, imageMarkdown, parseExistingPrompt, validatePromptAssets } from './lib/prompt';
+import { normalizeSlotPreset, sortSlotsByLabels } from './lib/presets';
 import {
   downloadBlob,
   filenameFor,
@@ -94,9 +95,10 @@ function initialData(): AppData {
         delete cleanProject.compactPrompt;
         return cleanProject;
       }),
-      presets: stored.presets.map((preset) =>
-        preset.name === '기본 감정 세트' ? { ...preset, situations: { ...DEFAULT_SITUATIONS } } : preset,
-      ),
+      presets: stored.presets.map((preset) => normalizeSlotPreset({
+        ...preset,
+        situations: preset.name === '기본 감정 세트' ? { ...DEFAULT_SITUATIONS } : preset.situations,
+      })),
       keywordLibrary: stored.keywordLibrary ?? createDefaultKeywordLibrary(),
     };
   }
@@ -106,7 +108,7 @@ function initialData(): AppData {
     projects: [project],
     activeProjectId: project.id,
     activeCharacterId: project.characters[0].id,
-    presets: [{ id: uid(), name: '기본 감정 세트', situations: { ...DEFAULT_SITUATIONS } }],
+    presets: [{ id: uid(), name: '기본 감정 세트', situations: { ...DEFAULT_SITUATIONS }, order: Object.keys(DEFAULT_SITUATIONS).map(Number) }],
     keywordLibrary: createDefaultKeywordLibrary(),
     theme: 'system',
   };
@@ -414,6 +416,93 @@ export default function App() {
     }
   }
 
+  async function swapSelectedSlotImages() {
+    const slots = character.slots.filter((slot) => selectedIds.has(slot.id));
+    if (slots.length !== 2) return flash('이미지를 교환할 슬롯 2개를 선택하세요.', 'error');
+    const remote = slots.filter((slot) => slot.remotePath && slot.remoteSha) as Array<ImageSlot & { remotePath: string; remoteSha: string }>;
+    if (remote.length === 1) return flash('원격 슬롯과 로컬 슬롯은 직접 교환할 수 없습니다. 먼저 두 슬롯을 동기화하세요.', 'error');
+    const names = slots.map((slot) => filenameFor(project, character, slot.number));
+    if (!window.confirm(`두 슬롯의 이미지만 교환할까요? 상황명·표시 순서·숫자 코드는 유지됩니다.\n\n${names[0]} ↔ ${names[1]}${remote.length ? '\n\nGitHub 원격 이미지도 함께 교환됩니다.' : ''}`)) return;
+    setProcessing(true);
+    try {
+      if (remote.length === 2) {
+        if (!client) throw new Error('원격 이미지를 교환하려면 GitHub에 연결하세요.');
+        await client.swapFiles(project.repository, { path: remote[0].remotePath, sha: remote[0].remoteSha }, { path: remote[1].remotePath, sha: remote[1].remoteSha }, `Swap ${names[0]} and ${names[1]}`);
+      }
+      const imageKeys: Array<keyof ImageSlot> = ['originalName', 'originalBlobId', 'convertedBlobId', 'width', 'height', 'originalSize', 'convertedSize', 'convertedFormat'];
+      updateCharacter((current) => ({
+        ...current,
+        slots: current.slots.map((slot) => {
+          if (slot.id !== slots[0].id && slot.id !== slots[1].id) return slot;
+          const other = slot.id === slots[0].id ? slots[1] : slots[0];
+          const next = { ...slot };
+          for (const key of imageKeys) (next as Record<string, unknown>)[key] = other[key];
+          return next;
+        }),
+      }));
+      if (remote.length) await refreshRemoteImages();
+      setSelectedIds(new Set());
+      flash('두 슬롯의 이미지를 교환했습니다. 숫자 코드와 파일명은 유지됩니다.');
+    } catch (error) {
+      flash(error instanceof Error ? error.message : '슬롯 이미지 교환에 실패했습니다.', 'error');
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  async function applySlotNumbers(changes: Array<{ slot: ImageSlot; nextNumber: number }>) {
+    const changed = changes.filter(({ slot, nextNumber }) => slot.number !== nextNumber);
+    if (!changed.length) return;
+    const changingIds = new Set(changed.map(({ slot }) => slot.id));
+    const occupied = new Set(character.slots.filter((slot) => !changingIds.has(slot.id)).map((slot) => slot.number));
+    if (changed.some(({ nextNumber }) => nextNumber < 1 || occupied.has(nextNumber)) || new Set(changed.map((item) => item.nextNumber)).size !== changed.length) return flash('변경할 숫자 코드가 다른 슬롯과 충돌합니다.', 'error');
+    const lines = changed.map(({ slot, nextNumber }) => {
+      const situation = project.codeMode === 'shared' ? project.sharedSituations[slot.number] ?? slot.situation : slot.situation;
+      const nextFile = filenameFor(project, character, nextNumber);
+      return `${filenameFor(project, character, slot.number)} → ${nextFile}\n프롬프트: ${slot.number}=${situation} → ${nextNumber}=${situation}`;
+    });
+    if (!window.confirm(`실제 숫자 코드를 변경할까요? 표시 순서가 아니라 파일명과 프롬프트가 바뀝니다.\n\n${lines.join('\n\n')}`)) return;
+    const remoteChanges = changed.filter(({ slot }) => slot.remotePath && slot.remoteSha).map(({ slot, nextNumber }) => ({
+      path: slot.remotePath!, sha: slot.remoteSha!, nextPath: normalizePath([project.repository.path, filenameFor(project, character, nextNumber)].filter(Boolean).join('/')),
+    }));
+    setProcessing(true);
+    try {
+      if (remoteChanges.length) {
+        if (!client) throw new Error('업로드된 슬롯의 숫자 코드를 바꾸려면 GitHub에 연결하세요.');
+        const latest = await client.listImages(project.repository);
+        const sourcePaths = new Set(remoteChanges.map((item) => item.path));
+        const collision = remoteChanges.find((item) => latest.some((file) => file.path === item.nextPath && !sourcePaths.has(file.path)));
+        if (collision) throw new Error(`${collision.nextPath} 원격 파일이 이미 존재합니다.`);
+        if (remoteChanges.some((item) => sourcePaths.has(item.nextPath))) throw new Error('서로의 기존 원격 파일명으로 동시에 변경할 수 없습니다. 빈 숫자 코드로 먼저 이동하세요.');
+        await client.renameFiles(project.repository, remoteChanges, `Renumber ${changed.length} image slots`);
+      }
+      updateProject((current) => {
+        const numberMap = new Map(changed.map(({ slot, nextNumber }) => [slot.number, nextNumber]));
+        const sharedSituations = { ...current.sharedSituations };
+        if (current.codeMode === 'shared') {
+          for (const { slot } of changed) delete sharedSituations[slot.number];
+          for (const { slot, nextNumber } of changed) sharedSituations[nextNumber] = current.sharedSituations[slot.number] ?? slot.situation;
+        }
+        return { ...current, sharedSituations, characters: current.characters.map((entry) => entry.id === character.id ? { ...entry, slots: entry.slots.map((slot) => numberMap.has(slot.number) ? { ...slot, number: numberMap.get(slot.number)!, status: slot.status === 'synced' ? 'modified' as const : slot.status, remotePath: undefined, remoteSha: undefined } : slot) } : entry) };
+      });
+      if (remoteChanges.length) await refreshRemoteImages();
+      setSelectedIds(new Set());
+      flash(`${changed.length}개 슬롯의 실제 숫자 코드와 파일명을 변경했습니다.`);
+    } catch (error) {
+      flash(error instanceof Error ? error.message : '숫자 코드 변경에 실패했습니다.', 'error');
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  async function renumberSelectedSlots() {
+    const slots = character.slots.filter((slot) => selectedIds.has(slot.id));
+    if (!slots.length) return flash('번호를 재정렬할 슬롯을 선택하세요.', 'error');
+    const start = Number(window.prompt('첫 번째 숫자 코드를 입력하세요. 선택한 표시 순서대로 연속 번호가 배정됩니다.', '1'));
+    if (!Number.isInteger(start) || start < 1) return;
+    await applySlotNumbers(slots.map((slot, index) => ({ slot, nextNumber: start + index })));
+  }
+
   function addProject() {
     const next = createProject(`프로젝트 ${data.projects.length + 1}`);
     setData((current) => ({
@@ -502,25 +591,42 @@ export default function App() {
   function saveCurrentPreset() {
     const name = window.prompt('새 프리셋 이름을 입력하세요.', `${project.name} 상황`);
     if (!name?.trim()) return;
-    const situations = project.codeMode === 'shared'
-      ? { ...project.sharedSituations }
-      : Object.fromEntries(character.slots.map((slot) => [slot.number, slot.situation]));
-    setData((current) => ({ ...current, presets: [...current.presets, { id: uid(), name: name.trim(), situations }] }));
+    const situations = Object.fromEntries(character.slots.map((slot) => [slot.number, project.codeMode === 'shared' ? project.sharedSituations[slot.number] ?? slot.situation : slot.situation]));
+    const order = character.slots.map((slot) => slot.number);
+    setData((current) => ({ ...current, presets: [...current.presets, { id: uid(), name: name.trim(), situations, order }] }));
     flash('현재 상황 코드를 프리셋으로 저장했습니다.');
+  }
+
+  function overwritePreset(id: string) {
+    const target = data.presets.find((preset) => preset.id === id);
+    if (!target || !window.confirm(`“${target.name}” 프리셋을 현재 캐릭터 슬롯 구성으로 덮어쓸까요?`)) return;
+    const situations = Object.fromEntries(character.slots.map((slot) => [slot.number, project.codeMode === 'shared' ? project.sharedSituations[slot.number] ?? slot.situation : slot.situation]));
+    const order = character.slots.map((slot) => slot.number);
+    setData((current) => ({ ...current, presets: current.presets.map((preset) => preset.id === id ? { ...preset, situations, order } : preset) }));
+    flash(`“${target.name}” 프리셋을 현재 슬롯 구성으로 갱신했습니다.`);
+  }
+
+  function sortSlotsByPreset(preset: SlotPreset) {
+    const labelOrder = preset.order.map((number) => preset.situations[number]);
+    updateCharacter((current) => ({
+      ...current,
+      slots: sortSlotsByLabels(current.slots, labelOrder, (slot) => project.codeMode === 'shared' ? project.sharedSituations[slot.number] ?? slot.situation : slot.situation),
+    }));
+    flash(`“${preset.name}” 순서로 슬롯을 정렬했습니다. 숫자 코드와 원격 파일명은 변경하지 않았습니다.`);
   }
 
   function applyPreset(preset: AppData['presets'][number]) {
     if (project.codeMode === 'shared') {
       updateProject((current) => ({ ...current, sharedSituations: { ...preset.situations } }));
-    } else {
-      updateCharacter((current) => ({
-        ...current,
-        slots: Object.entries(preset.situations).map(([number, situation]) => {
-          const existing = current.slots.find((slot) => slot.number === Number(number));
-          return existing ? { ...existing, situation } : { id: uid(), number: Number(number), situation, status: 'local' as const };
-        }),
-      }));
     }
+    updateCharacter((current) => {
+      const ordered = preset.order.map((number) => {
+        const existing = current.slots.find((slot) => slot.number === number);
+        return existing ? { ...existing, situation: preset.situations[number] } : { id: uid(), number, situation: preset.situations[number], status: 'local' as const };
+      });
+      const included = new Set(preset.order);
+      return { ...current, slots: [...ordered, ...current.slots.filter((slot) => !included.has(slot.number))] };
+    });
     flash(`“${preset.name}” 프리셋을 적용했습니다.`);
   }
 
@@ -533,7 +639,7 @@ export default function App() {
     try {
       const parsed = JSON.parse(await file.text()) as { version?: number; presets?: AppData['presets'] };
       if (parsed.version !== 1 || !Array.isArray(parsed.presets)) throw new Error('올바른 프리셋 JSON이 아닙니다.');
-      const valid = parsed.presets.filter((item) => item && typeof item.name === 'string' && typeof item.situations === 'object').map((item) => ({ ...item, id: uid() }));
+      const valid = parsed.presets.filter((item) => item && typeof item.name === 'string' && typeof item.situations === 'object').map((item) => normalizeSlotPreset({ ...item, id: uid() }));
       setData((current) => ({ ...current, presets: [...current.presets, ...valid] }));
       flash(`${valid.length}개 프리셋을 가져왔습니다.`);
     } catch (error) {
@@ -1050,6 +1156,8 @@ export default function App() {
           <div className="toolbar-spacer" />
           {selectedIds.size > 0 && <>
             <button className="button ghost" onClick={reconvertSelected}>선택 변환</button>
+            <button className="button ghost" disabled={selectedIds.size !== 2} onClick={() => void swapSelectedSlotImages()}>이미지 교환</button>
+            <button className="button ghost" onClick={() => void renumberSelectedSlots()}>실제 번호 재정렬</button>
             <button className="button danger-ghost" onClick={() => void removeSlots(selectedIds)}>선택 삭제</button>
           </>}
           <label className="search"><span>⌕</span><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="상황, 코드, 파일명 검색" /></label>
@@ -1144,6 +1252,7 @@ export default function App() {
               preview={(selectedSlot.status === 'synced' && projectBaseUrl(project) ? cacheBustedUrl(`${projectBaseUrl(project)}/${filenameFor(project, character, selectedSlot.number)}`, selectedSlot.remoteSha) : undefined) ?? previews[selectedSlot.id]}
               onUpdate={updateSlot}
               onUpdateProject={updateProject}
+              onChangeNumber={(nextNumber) => void applySlotNumbers([{ slot: selectedSlot, nextNumber }])}
               onReplace={() => replaceInputRef.current?.click()}
               onRemove={() => void removeSlots(new Set([selectedSlot.id]))}
               onCopy={(text) => void navigator.clipboard.writeText(text).then(() => flash('클립보드에 복사했습니다.'))}
@@ -1199,23 +1308,30 @@ export default function App() {
         <p className="security-note">GitHub 토큰과 로컬 이미지 파일은 JSON 백업에 포함되지 않습니다.</p>
       </Modal>}
 
-      {dialog === 'preset' && <Modal title="감정 및 상황 프리셋" onClose={() => setDialog(null)}>
-        <p className="helper">상황 코드 세트를 프로젝트와 캐릭터 사이에서 재사용할 수 있습니다. 현재 코드 모드에 맞춰 적용됩니다.</p>
-        <div className="repo-list preset-list">{data.presets.map((preset) => <div className="preset-row" key={preset.id}><button onClick={() => applyPreset(preset)}><span>▤</span><strong>{preset.name}</strong><small>{Object.keys(preset.situations).length}개 코드</small></button><button className="preset-delete" title="프리셋 삭제" onClick={() => { if (window.confirm(`“${preset.name}” 프리셋을 삭제할까요?`)) setData((current) => ({ ...current, presets: current.presets.filter((item) => item.id !== preset.id) })); }}>×</button></div>)}</div>
-        <input ref={presetInputRef} hidden type="file" accept="application/json" onChange={(event) => void importPresets(event.target.files?.[0])} />
-        <div className="modal-actions split"><div><button className="button ghost" onClick={exportPresets}>JSON 내보내기</button><button className="button ghost" onClick={() => presetInputRef.current?.click()}>JSON 가져오기</button></div><button className="button primary" onClick={saveCurrentPreset}>현재 코드로 새 프리셋</button></div>
-      </Modal>}
+      {dialog === 'preset' && <PresetManagerModal
+        presets={data.presets}
+        onChange={(updater) => setData((current) => ({ ...current, presets: updater(current.presets) }))}
+        onApply={applyPreset}
+        onSortSlots={sortSlotsByPreset}
+        onOverwrite={overwritePreset}
+        onSaveNew={saveCurrentPreset}
+        onExport={exportPresets}
+        onImport={() => presetInputRef.current?.click()}
+        onClose={() => setDialog(null)}
+      />}
+      <input ref={presetInputRef} hidden type="file" accept="application/json" onChange={(event) => void importPresets(event.target.files?.[0])} />
     </div>
   );
 }
 
-function Inspector({ project, character, slot, preview, onUpdate, onUpdateProject, onReplace, onRemove, onCopy }: {
+function Inspector({ project, character, slot, preview, onUpdate, onUpdateProject, onChangeNumber, onReplace, onRemove, onCopy }: {
   project: Project;
   character: Character;
   slot: ImageSlot;
   preview?: string;
   onUpdate: (id: string, patch: Partial<ImageSlot>) => void;
   onUpdateProject: (updater: (project: Project) => Project) => void;
+  onChangeNumber: (number: number) => void;
   onReplace: () => void;
   onRemove: () => void;
   onCopy: (text: string) => void;
@@ -1230,7 +1346,7 @@ function Inspector({ project, character, slot, preview, onUpdate, onUpdateProjec
         if (project.codeMode === 'shared') onUpdateProject((current) => ({ ...current, sharedSituations: { ...current.sharedSituations, [slot.number]: event.target.value } }));
         else onUpdate(slot.id, { situation: event.target.value, status: slot.status === 'synced' ? 'modified' : slot.status });
       }} /></label>
-      <div className="split-fields"><label>캐릭터 코드<input value={character.code} disabled /></label><label>숫자 코드<input type="number" min="1" value={slot.number} onChange={(event) => onUpdate(slot.id, { number: Math.max(1, Number(event.target.value)), status: slot.status === 'synced' ? 'modified' : slot.status })} /></label></div>
+      <div className="split-fields"><label>캐릭터 코드<input value={character.code} disabled /></label><label>숫자 코드<input key={slot.number} type="number" min="1" defaultValue={slot.number} onBlur={(event) => onChangeNumber(Math.max(1, Number(event.target.value)))} /></label></div>
       <label>최종 파일명<div className="copy-field"><span>{filenameFor(project, character, slot.number)}</span><button onClick={() => onCopy(filenameFor(project, character, slot.number))}>복사</button></div></label>
       <label>호스팅 URL<div className="copy-field multiline"><span>{url}</span><button onClick={() => onCopy(url)}>복사</button></div></label>
       <button className="button secondary full" onClick={() => onCopy(imageMarkdown(project, character, slot.number))}>마크다운 복사</button>
@@ -1267,6 +1383,84 @@ function PromptPanel({ project, prompt, onUpdate, onValidate, onCopy }: { projec
     </div>
     <button className="text-button" onClick={() => onCopy(generateCodeRules(project))}>코드 치환 규칙만 복사</button>
   </div>;
+}
+
+function PresetManagerModal({ presets, onChange, onApply, onSortSlots, onOverwrite, onSaveNew, onExport, onImport, onClose }: {
+  presets: SlotPreset[];
+  onChange: (updater: (presets: SlotPreset[]) => SlotPreset[]) => void;
+  onApply: (preset: SlotPreset) => void;
+  onSortSlots: (preset: SlotPreset) => void;
+  onOverwrite: (id: string) => void;
+  onSaveNew: () => void;
+  onExport: () => void;
+  onImport: () => void;
+  onClose: () => void;
+}) {
+  const [editingId, setEditingId] = useState(presets[0]?.id ?? '');
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [bulk, setBulk] = useState('');
+  const [dragNumber, setDragNumber] = useState<number | null>(null);
+  const preset = presets.find((item) => item.id === editingId) ?? presets[0];
+  const updatePreset = (updater: (preset: SlotPreset) => SlotPreset) => preset && onChange((current) => current.map((item) => item.id === preset.id ? updater(item) : item));
+  const movePreset = (id: string, direction: -1 | 1) => onChange((current) => {
+    const next = [...current]; const index = next.findIndex((item) => item.id === id); const target = index + direction;
+    if (index < 0 || target < 0 || target >= next.length) return current;
+    [next[index], next[target]] = [next[target], next[index]]; return next;
+  });
+  const moveItem = (number: number, direction: -1 | 1) => updatePreset((current) => {
+    const order = [...current.order]; const index = order.indexOf(number); const target = index + direction;
+    if (index < 0 || target < 0 || target >= order.length) return current;
+    [order[index], order[target]] = [order[target], order[index]]; return { ...current, order };
+  });
+  const moveItemTo = (number: number, targetNumber: number) => updatePreset((current) => {
+    const order = current.order.filter((item) => item !== number); const target = order.indexOf(targetNumber);
+    order.splice(target < 0 ? order.length : target, 0, number); return { ...current, order };
+  });
+  const removeNumbers = (numbers: Set<number>) => updatePreset((current) => ({
+    ...current,
+    order: current.order.filter((number) => !numbers.has(number)),
+    situations: Object.fromEntries(Object.entries(current.situations).filter(([number]) => !numbers.has(Number(number)))),
+  }));
+  const addBulk = () => {
+    if (!preset) return;
+    const labels = bulk.split(/[\n,]/).map((item) => item.trim()).filter(Boolean);
+    if (!labels.length) return;
+    let nextNumber = Math.max(0, ...Object.keys(preset.situations).map(Number)) + 1;
+    updatePreset((current) => {
+      const situations = { ...current.situations }; const order = [...current.order];
+      for (const label of labels) { while (nextNumber in situations) nextNumber += 1; situations[nextNumber] = label; order.push(nextNumber); nextNumber += 1; }
+      return { ...current, situations, order };
+    });
+    setBulk('');
+  };
+  return <Modal title="프리셋 관리" onClose={onClose} wide>
+    <div className="preset-manager">
+      <aside className="preset-manager-list">
+        <div className="preset-manager-title"><strong>프리셋</strong><button className="button ghost" onClick={onSaveNew}>＋ 새로 저장</button></div>
+        {presets.map((item, index) => <div className={`preset-manager-row ${preset?.id === item.id ? 'active' : ''}`} key={item.id}>
+          <button className="preset-open" onClick={() => { setEditingId(item.id); setSelected(new Set()); }}><strong>{item.name}</strong><small>{item.order.length}개</small></button>
+          <button disabled={index === 0} onClick={() => movePreset(item.id, -1)}>↑</button><button disabled={index === presets.length - 1} onClick={() => movePreset(item.id, 1)}>↓</button>
+          <button title="복제" onClick={() => onChange((current) => [...current, { ...item, id: uid(), name: `${item.name} 복사본`, situations: { ...item.situations }, order: [...item.order] }])}>⧉</button>
+          <button title="삭제" onClick={() => { if (window.confirm(`“${item.name}” 프리셋을 삭제할까요?`)) { onChange((current) => current.filter((entry) => entry.id !== item.id)); if (editingId === item.id) setEditingId(''); } }}>×</button>
+        </div>)}
+        <div className="preset-io"><button onClick={onExport}>JSON 내보내기</button><button onClick={onImport}>JSON 가져오기</button></div>
+      </aside>
+      <section className="preset-editor">
+        {preset ? <>
+          <div className="preset-editor-head"><label>프리셋 이름<input value={preset.name} onChange={(event) => updatePreset((current) => ({ ...current, name: event.target.value }))} /></label><div><button className="button ghost" onClick={() => onSortSlots(preset)}>표시 순서만 적용</button><button className="button secondary" onClick={() => onOverwrite(preset.id)}>현재 슬롯으로 덮어쓰기</button><button className="button primary" onClick={() => onApply(preset)}>구성 적용</button></div></div>
+          <p className="helper">행 순서는 화면 표시와 신규 슬롯 생성 순서입니다. 숫자 코드는 별도 값이며 순서 이동만으로 파일명이 바뀌지 않습니다.</p>
+          <div className="preset-bulk"><textarea value={bulk} onChange={(event) => setBulk(event.target.value)} placeholder="쉼표 또는 줄바꿈으로 여러 키워드 추가" /><button className="button secondary" onClick={addBulk}>일괄 추가</button><button className="button danger-ghost" disabled={!selected.size} onClick={() => { removeNumbers(selected); setSelected(new Set()); }}>선택 삭제</button></div>
+          <div className="preset-items">{preset.order.map((number, index) => <div key={number} draggable onDragStart={() => setDragNumber(number)} onDragOver={(event) => event.preventDefault()} onDrop={() => { if (dragNumber !== null && dragNumber !== number) moveItemTo(dragNumber, number); setDragNumber(null); }}>
+            <span className="drag-handle">⠿</span><input type="checkbox" checked={selected.has(number)} onChange={(event) => setSelected((current) => { const next = new Set(current); event.target.checked ? next.add(number) : next.delete(number); return next; })} />
+            <label>번호<input type="number" min="1" value={number} onChange={(event) => { const nextNumber = Math.max(1, Number(event.target.value)); if (nextNumber === number || nextNumber in preset.situations) return; updatePreset((current) => ({ ...current, situations: { ...Object.fromEntries(Object.entries(current.situations).filter(([key]) => Number(key) !== number)), [nextNumber]: current.situations[number] }, order: current.order.map((item) => item === number ? nextNumber : item) })); }} /></label>
+            <label>키워드<input value={preset.situations[number] ?? ''} onChange={(event) => updatePreset((current) => ({ ...current, situations: { ...current.situations, [number]: event.target.value } }))} /></label>
+            <button disabled={index === 0} onClick={() => moveItem(number, -1)}>↑</button><button disabled={index === preset.order.length - 1} onClick={() => moveItem(number, 1)}>↓</button><button onClick={() => removeNumbers(new Set([number]))}>×</button>
+          </div>)}</div>
+        </> : <div className="remote-empty">왼쪽에서 프리셋을 선택하거나 현재 슬롯으로 새 프리셋을 저장하세요.</div>}
+      </section>
+    </div>
+    <div className="modal-actions"><button className="button primary" onClick={onClose}>완료</button></div>
+  </Modal>;
 }
 
 function RemoteManagerModal({ files, selected, busy, onToggle, onToggleAll, onRefresh, onDelete, onReplace, onRename, onSwap, onClose }: {
@@ -1419,9 +1613,12 @@ function KeywordLibraryView({ library, project, activeCharacterId, onUpdate, onA
   const [sort, setSort] = useState<'library' | 'frequency' | 'recent' | 'name'>('library');
   const [selected, setSelected] = useState<string[]>([]);
   const [targets, setTargets] = useState<string[]>([activeCharacterId]);
+  const [draggedKeyword, setDraggedKeyword] = useState('');
+  const [activeKeywordPresetId, setActiveKeywordPresetId] = useState('');
   const importRef = useRef<HTMLInputElement>(null);
   const categories = [...library.categories].sort((a, b) => a.order - b.order);
   const categoryOrder = new Map(categories.map((category, index) => [category.id, index]));
+  const keywordOrder = new Map(library.keywords.map((keyword, index) => [keyword.id, index]));
   const query = search.trim().toLocaleLowerCase('ko');
   const registeredLabels = new Set(
     project.characters
@@ -1439,7 +1636,7 @@ function KeywordLibraryView({ library, project, activeCharacterId, onUpdate, onA
       if (sort === 'frequency') return b.useCount - a.useCount || a.label.localeCompare(b.label, 'ko');
       if (sort === 'recent') return (b.lastUsedAt ?? '').localeCompare(a.lastUsedAt ?? '') || a.label.localeCompare(b.label, 'ko');
       if (sort === 'name') return a.label.localeCompare(b.label, 'ko');
-      return (categoryOrder.get(a.categoryId) ?? 999) - (categoryOrder.get(b.categoryId) ?? 999) || a.label.localeCompare(b.label, 'ko');
+      return (categoryOrder.get(a.categoryId) ?? 999) - (categoryOrder.get(b.categoryId) ?? 999) || (keywordOrder.get(a.id) ?? 0) - (keywordOrder.get(b.id) ?? 0);
     });
 
   const toggleKeyword = (id: string) => setSelected((current) => current.includes(id) ? current.filter((item) => item !== id) : [...current, id]);
@@ -1488,6 +1685,30 @@ function KeywordLibraryView({ library, project, activeCharacterId, onUpdate, onA
     onUpdate((current) => ({ ...current, categories: ordered.map((item, order) => ({ ...item, order })) }));
   };
 
+  const moveKeyword = (id: string, direction: -1 | 1) => onUpdate((current) => {
+    const keyword = current.keywords.find((item) => item.id === id);
+    if (!keyword) return current;
+    const categoryIds = current.keywords.filter((item) => item.categoryId === keyword.categoryId).map((item) => item.id);
+    const index = categoryIds.indexOf(id); const targetId = categoryIds[index + direction];
+    if (!targetId) return current;
+    const next = [...current.keywords]; const from = next.findIndex((item) => item.id === id); const to = next.findIndex((item) => item.id === targetId);
+    [next[from], next[to]] = [next[to], next[from]]; return { ...current, keywords: next };
+  });
+
+  const moveKeywordsToCategory = (categoryId: string) => {
+    if (!selected.length) return;
+    const ids = new Set(selected);
+    onUpdate((current) => ({ ...current, keywords: current.keywords.map((keyword) => ids.has(keyword.id) ? { ...keyword, categoryId } : keyword) }));
+    onFlash(`${selected.length}개 키워드를 다른 카테고리로 이동했습니다.`);
+  };
+
+  const reorderKeyword = (sourceId: string, targetId: string) => onUpdate((current) => {
+    const next = [...current.keywords]; const from = next.findIndex((item) => item.id === sourceId); const to = next.findIndex((item) => item.id === targetId);
+    if (from < 0 || to < 0) return current;
+    const [source] = next.splice(from, 1); const moved = { ...source, categoryId: next[to > from ? to - 1 : to].categoryId }; next.splice(to, 0, moved);
+    return { ...current, keywords: next };
+  });
+
   const addKeywords = () => {
     const categoryId = !['all', 'favorites', 'recent'].includes(filter) ? filter : categories[0]?.id;
     if (!categoryId) return onFlash('먼저 카테고리를 추가하세요.', 'error');
@@ -1534,6 +1755,12 @@ function KeywordLibraryView({ library, project, activeCharacterId, onUpdate, onA
     const preset: KeywordPreset = { id: `keyword-preset-${uid()}`, name: name.trim(), keywordIds: [...selected] };
     onUpdate((current) => ({ ...current, presets: [...current.presets, preset] }));
     onFlash('키워드 조합을 프리셋으로 저장했습니다.');
+  };
+
+  const updateActiveKeywordPreset = () => {
+    if (!activeKeywordPresetId || !selected.length) return onFlash('프리셋과 키워드를 선택하세요.', 'error');
+    onUpdate((current) => ({ ...current, presets: current.presets.map((preset) => preset.id === activeKeywordPresetId ? { ...preset, keywordIds: [...selected] } : preset) }));
+    onFlash('선택한 순서로 키워드 프리셋을 덮어썼습니다.');
   };
 
   const exportLibrary = () => downloadBlob(
@@ -1609,7 +1836,10 @@ function KeywordLibraryView({ library, project, activeCharacterId, onUpdate, onA
           <button className="category-main" onClick={() => setFilter(category.id)}><span>{category.name}</span><small>{library.keywords.filter((keyword) => keyword.categoryId === category.id).length}</small></button>
           <div className="category-actions"><button disabled={index === 0} onClick={() => moveCategory(category.id, -1)}>↑</button><button disabled={index === categories.length - 1} onClick={() => moveCategory(category.id, 1)}>↓</button><button onClick={() => renameCategory(category.id)}>✎</button><button onClick={() => deleteCategory(category.id)}>×</button></div>
         </div>)}</div>
-        {library.presets.length > 0 && <><div className="library-filter-heading"><span>선택 프리셋</span></div><div className="keyword-presets">{library.presets.map((preset) => <div key={preset.id}><button onClick={() => setSelected(preset.keywordIds.filter((id) => library.keywords.some((keyword) => keyword.id === id)))}>{preset.name}<small>{preset.keywordIds.length}</small></button><button onClick={() => onUpdate((current) => ({ ...current, presets: current.presets.filter((item) => item.id !== preset.id) }))}>×</button></div>)}</div></>}
+        {library.presets.length > 0 && <><div className="library-filter-heading"><span>키워드 프리셋</span></div><div className="keyword-presets">{library.presets.map((preset, index) => <div className={activeKeywordPresetId === preset.id ? 'active' : ''} key={preset.id}>
+          <button onClick={() => { setActiveKeywordPresetId(preset.id); setSelected(preset.keywordIds.filter((id) => library.keywords.some((keyword) => keyword.id === id))); }}>{preset.name}<small>{preset.keywordIds.length}</small></button>
+          <span className="keyword-preset-actions"><button disabled={index === 0} onClick={() => onUpdate((current) => { const presets = [...current.presets]; [presets[index - 1], presets[index]] = [presets[index], presets[index - 1]]; return { ...current, presets }; })}>↑</button><button disabled={index === library.presets.length - 1} onClick={() => onUpdate((current) => { const presets = [...current.presets]; [presets[index + 1], presets[index]] = [presets[index], presets[index + 1]]; return { ...current, presets }; })}>↓</button><button onClick={() => { const name = window.prompt('프리셋 이름을 수정하세요.', preset.name); if (name?.trim()) onUpdate((current) => ({ ...current, presets: current.presets.map((item) => item.id === preset.id ? { ...item, name: name.trim() } : item) })); }}>✎</button><button onClick={() => onUpdate((current) => ({ ...current, presets: [...current.presets, { ...preset, id: `keyword-preset-${uid()}`, name: `${preset.name} 복사본`, keywordIds: [...preset.keywordIds] }] }))}>⧉</button><button onClick={() => onUpdate((current) => ({ ...current, presets: current.presets.filter((item) => item.id !== preset.id) }))}>×</button></span>
+        </div>)}</div></>}
       </aside>
 
       <main className="keyword-browser">
@@ -1618,6 +1848,9 @@ function KeywordLibraryView({ library, project, activeCharacterId, onUpdate, onA
           <select value={sort} onChange={(event) => setSort(event.target.value as typeof sort)}><option value="library">라이브러리 순서</option><option value="frequency">사용 빈도순</option><option value="recent">최근 사용순</option><option value="name">가나다순</option></select>
           <button className="button secondary" onClick={addKeywords}>＋ 키워드 추가</button>
           <button className="button ghost" onClick={editKeyword}>편집·유사어</button>
+          <button className="button ghost" disabled={selected.length !== 1} onClick={() => moveKeyword(selected[0], -1)}>↑ 순서</button>
+          <button className="button ghost" disabled={selected.length !== 1} onClick={() => moveKeyword(selected[0], 1)}>↓ 순서</button>
+          <select value="" disabled={!selected.length} onChange={(event) => moveKeywordsToCategory(event.target.value)}><option value="">카테고리 이동</option>{categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select>
           <button className="button danger-ghost" onClick={deleteKeywords}>삭제</button>
         </div>
         <div className="keyword-summary"><strong>{visibleKeywords.length.toLocaleString()}개</strong><span>선택 {selected.length}개</span><span>등록됨 표시는 선택한 대상 캐릭터 기준입니다.</span></div>
@@ -1625,7 +1858,7 @@ function KeywordLibraryView({ library, project, activeCharacterId, onUpdate, onA
           {categories.filter((category) => ['all', 'favorites', 'recent'].includes(filter) || category.id === filter).map((category) => {
             const items = visibleKeywords.filter((keyword) => keyword.categoryId === category.id);
             if (!items.length) return null;
-            return <section key={category.id}><h2>{category.name}<small>{items.length}</small></h2><div className="keyword-chips">{items.map((keyword) => <div className={`keyword-chip ${selected.includes(keyword.id) ? 'selected' : ''} ${registeredLabels.has(keyword.label) ? 'registered' : ''}`} key={keyword.id}>
+            return <section key={category.id}><h2>{category.name}<small>{items.length}</small></h2><div className="keyword-chips">{items.map((keyword) => <div draggable onDragStart={() => setDraggedKeyword(keyword.id)} onDragOver={(event) => event.preventDefault()} onDrop={() => { if (draggedKeyword && draggedKeyword !== keyword.id) reorderKeyword(draggedKeyword, keyword.id); setDraggedKeyword(''); }} className={`keyword-chip ${selected.includes(keyword.id) ? 'selected' : ''} ${registeredLabels.has(keyword.label) ? 'registered' : ''}`} key={keyword.id}>
               <button className="favorite-toggle" title="즐겨찾기" onClick={() => toggleFavorite(keyword.id)}>{keyword.favorite ? '★' : '☆'}</button>
               <button className="keyword-label" onClick={() => toggleKeyword(keyword.id)}>{keyword.label}{registeredLabels.has(keyword.label) && <i>✓</i>}</button>
               {keyword.useCount > 0 && <small>{keyword.useCount}</small>}
@@ -1643,7 +1876,7 @@ function KeywordLibraryView({ library, project, activeCharacterId, onUpdate, onA
           return <div key={id}><span>{index + 1}</span><strong>{keyword.label}</strong><button disabled={index === 0} onClick={() => moveSelection(index, -1)}>↑</button><button disabled={index === selected.length - 1} onClick={() => moveSelection(index, 1)}>↓</button><button onClick={() => toggleKeyword(id)}>×</button></div>;
         })}{!selected.length && <p>중앙에서 키워드를 선택하면 순서대로 표시됩니다.</p>}</div>
         <div className="target-characters"><strong>대상 캐릭터</strong>{project.characters.map((character) => <label key={character.id}><input type="checkbox" checked={targets.includes(character.id)} onChange={(event) => setTargets((current) => event.target.checked ? [...current, character.id] : current.filter((id) => id !== character.id))} /><span className="code-avatar">{character.code}</span><span>{character.name}</span><small>{character.slots.length}개</small></label>)}</div>
-        <div className="selection-actions"><button className="button secondary" onClick={savePreset}>선택 조합 프리셋 저장</button><button className="button primary" disabled={!selected.length || !targets.length} onClick={addSelectedSlots}>이미지 슬롯 일괄 추가</button></div>
+        <div className="selection-actions"><button className="button ghost" disabled={!activeKeywordPresetId || !selected.length} onClick={updateActiveKeywordPreset}>선택 프리셋 덮어쓰기</button><button className="button secondary" onClick={savePreset}>다른 이름으로 프리셋 저장</button><button className="button primary" disabled={!selected.length || !targets.length} onClick={addSelectedSlots}>이미지 슬롯 일괄 추가</button></div>
       </aside>
     </div>
   </section>;

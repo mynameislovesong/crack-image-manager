@@ -66,9 +66,6 @@ export interface Project {
   codeMode: CodeMode;
   characters: Character[];
   sharedSituations: Record<number, string>;
-  promptTemplate: string;
-  promptFormat: 'url-template' | 'legacy';
-  compactPrompt: boolean;
   onlyUploaded: boolean;
 }
 
@@ -134,17 +131,4 @@ export const DEFAULT_SITUATIONS: Record<number, string> = {
   4: '화남',
 };
 
-export const DEFAULT_PROMPT_TEMPLATE = `#이미지 출력
-## 내부 이미지
--사용 금지
-## 외부이미지 출력
--캐릭터 대사 위에 반드시 하나씩 출력
--지정된 코드외의 임의의코드 사용금지
--외부 이미지 출력 규칙
-이미지 출력 형식: ![](이미지URL)
-이미지 기본 경로: {{baseUrl}}
-이미지 파일명 규칙: {{filenameRule}}
-
-# 코드 치환 규칙
-{{codeRules}}`;
 

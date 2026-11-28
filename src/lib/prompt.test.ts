@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import type { Project } from '../types';
-import { DEFAULT_PROMPT_TEMPLATE } from '../types';
 import { fullImageUrlTemplate, generatePrompt, parseExistingPrompt, validatePromptAssets } from './prompt';
 import { filenameFor, projectBaseUrl, validateProject } from './utils';
 
@@ -27,9 +26,6 @@ const project: Project = {
       ],
     },
   ],
-  promptTemplate: DEFAULT_PROMPT_TEMPLATE,
-  promptFormat: 'url-template',
-  compactPrompt: true,
   onlyUploaded: false,
 };
 
@@ -76,12 +72,6 @@ describe('프롬프트 생성과 파싱', () => {
     expect(result).toContain('└A=하나/B=둘');
     expect(result).toContain('└A:1=기본/2=미소');
     expect(result).toContain('└B:3=전투');
-  });
-
-  it('기존 경로·파일명 형식을 선택할 수 있다', () => {
-    const result = generatePrompt({ ...project, promptFormat: 'legacy' });
-    expect(result).toContain('이미지 기본 경로:');
-    expect(result).toContain('이미지 파일명 규칙:');
   });
 
   it('변환 형식과 업로드 경로가 현재 설정과 다른 경우 감지한다', () => {

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import type { AppData, Character, GitHubRepository, GitHubUser, ImageSlot, KeywordLibrary, KeywordPreset, Project, SyncStatus } from './types';
-import { DEFAULT_PROMPT_TEMPLATE, DEFAULT_SITUATIONS } from './types';
+import { DEFAULT_SITUATIONS } from './types';
 import defaultKeywordData from './data/default-keyword-library.json';
 import { deleteBlob, getBlob, loadAppData, putBlob, saveAppData } from './lib/storage';
 import { convertImage, isSupportedImage } from './lib/images';
@@ -58,9 +58,6 @@ function createProject(name = '첫 프로젝트'): Project {
     codeMode: 'shared',
     characters: [character],
     sharedSituations: { ...DEFAULT_SITUATIONS },
-    promptTemplate: DEFAULT_PROMPT_TEMPLATE,
-    promptFormat: 'url-template',
-    compactPrompt: true,
     onlyUploaded: false,
   };
 }
@@ -90,7 +87,13 @@ function initialData(): AppData {
   if (stored?.projects.length) {
     return {
       ...stored,
-      projects: stored.projects.map((project) => ({ ...project, promptFormat: project.promptFormat ?? 'url-template' })),
+      projects: stored.projects.map((project) => {
+        const cleanProject = { ...project } as Project & Record<string, unknown>;
+        delete cleanProject.promptTemplate;
+        delete cleanProject.promptFormat;
+        delete cleanProject.compactPrompt;
+        return cleanProject;
+      }),
       presets: stored.presets.map((preset) =>
         preset.name === '기본 감정 세트' ? { ...preset, situations: { ...DEFAULT_SITUATIONS } } : preset,
       ),
@@ -1091,29 +1094,24 @@ function Inspector({ project, character, slot, preview, onUpdate, onUpdateProjec
 }
 
 function PromptPanel({ project, prompt, onUpdate, onValidate, onCopy }: { project: Project; prompt: string; onUpdate: (updater: (project: Project) => Project) => void; onValidate: () => boolean; onCopy: (text: string) => void }) {
-  const [editing, setEditing] = useState(false);
   const [completedPrompt, setCompletedPrompt] = useState('');
   const dirty = Boolean(completedPrompt && completedPrompt !== prompt);
   const outputPrompt = prompt;
   const completePrompt = () => {
     if (!onValidate()) return;
     setCompletedPrompt(prompt);
-    setEditing(false);
   };
   return <div className="prompt-panel">
     <div className="prompt-options">
-      <label className="prompt-format-field">출력 형식<select value={project.promptFormat} onChange={(event) => { setEditing(false); onUpdate((current) => ({ ...current, promptFormat: event.target.value as Project['promptFormat'] })); }}><option value="url-template">전체 URL 압축형</option><option value="legacy">기존 경로·파일명 형식</option></select></label>
       <label><input type="checkbox" checked={project.onlyUploaded} onChange={(event) => onUpdate((current) => ({ ...current, onlyUploaded: event.target.checked }))} /> 업로드 완료 코드만</label>
-      {project.promptFormat === 'legacy' && <label><input type="checkbox" checked={project.compactPrompt} onChange={(event) => onUpdate((current) => ({ ...current, compactPrompt: event.target.checked }))} /> 공백 최소화</label>}
     </div>
     <button className="button primary prompt-complete" onClick={completePrompt}>✓ 프롬프트 생성 완료</button>
     <div className={`completion-state ${dirty ? 'dirty' : completedPrompt ? 'done' : ''}`}>
       {dirty ? '설정이 변경되었습니다. 완료 버튼을 다시 눌러 갱신하세요.' : completedPrompt ? '형식 검증 완료 · 복사 가능한 최종본' : '설정을 확인한 뒤 완료 버튼을 눌러 최종본을 만드세요.'}
     </div>
     <div className="prompt-stat"><span>{completedPrompt ? '최종 프롬프트' : '실시간 미리보기'}</span><strong>{outputPrompt.length.toLocaleString()}자</strong></div>
-    {editing && project.promptFormat === 'legacy' ? <textarea className="template-editor" value={project.promptTemplate} onChange={(event) => onUpdate((current) => ({ ...current, promptTemplate: event.target.value }))} /> : <pre className="prompt-preview">{outputPrompt}</pre>}
+    <pre className="prompt-preview">{outputPrompt}</pre>
     <div className="prompt-actions">
-      {project.promptFormat === 'legacy' && <button className="button secondary" onClick={() => setEditing(!editing)}>{editing ? '미리보기' : '템플릿 편집'}</button>}
       <button className="button secondary" onClick={() => downloadBlob(new Blob([outputPrompt], { type: 'text/plain;charset=utf-8' }), `${project.name}-prompt.txt`)}>TXT</button>
       <button className="button primary grow" onClick={() => onCopy(outputPrompt)}>전체 복사</button>
     </div>

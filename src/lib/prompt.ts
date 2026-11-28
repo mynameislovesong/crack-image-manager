@@ -99,12 +99,7 @@ export function validatePromptAssets(project: Project) {
 }
 
 export function generatePrompt(project: Project, selectedCharacterIds?: Set<string>) {
-  if (project.promptFormat !== 'legacy') return generateUrlTemplatePrompt(project, selectedCharacterIds);
-  const prompt = project.promptTemplate
-    .replaceAll('{{baseUrl}}', projectBaseUrl(project))
-    .replaceAll('{{filenameRule}}', project.filenameRule.replace('{char}', '{캐릭터 코드}'))
-    .replaceAll('{{codeRules}}', generateCodeRules(project, selectedCharacterIds));
-  return project.compactPrompt ? prompt.replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim() : prompt;
+  return generateUrlTemplatePrompt(project, selectedCharacterIds);
 }
 
 export interface ParsedPrompt {
